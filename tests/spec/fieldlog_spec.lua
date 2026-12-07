@@ -4,7 +4,7 @@
 local wow = require("wow-api")
 local loader = require("support.addon_loader")
 
-local FILES = { "Modules/Core.lua", "Modules/EventWriter.lua", "Modules/FieldLog.lua" }
+local FILES = { "Modules/Core.lua", "Modules/EventWriter.lua", "Modules/RewardHook.lua", "Modules/FieldLog.lua" }
 
 -- A value the stub's issecretvalue reports as secret.
 local SECRET = setmetatable({}, { __tostring = function() return "<secret>" end })
@@ -136,9 +136,10 @@ describe("Modules/FieldLog.lua", function()
       load()
       assert.is_true(WF:IsEnabled("fieldlog"))
       assert.are.equal(1, #wow.frames())
+      -- PLAYER_REGEN_*: the combat-time option (G2), on by default.
       assert.are.same({
         "ADDON_ACTION_BLOCKED", "ADDON_ACTION_FORBIDDEN", "PLAYER_LEVEL_UP", "PLAYER_LOGOUT",
-        "PLAYER_XP_UPDATE", "QUEST_ACCEPTED", "QUEST_TURNED_IN",
+        "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED", "PLAYER_XP_UPDATE", "QUEST_ACCEPTED", "QUEST_TURNED_IN",
       }, registered_events())
     end)
 
@@ -657,6 +658,186 @@ describe("Modules/FieldLog.lua", function()
       assert.is_true(wow.chat_contains("usage: /wf note"))
       WF:HandleSlash("note " .. ("x"):rep(499) .. "\195\169")
       assert.are.equal(499, #events("note")[2].tx) -- the cut two-byte character is dropped
+    end)
+
+    it("stamps /wf note with the active guide step", function()
+      load({ addon = { currentGuide = { key = "Test|Sub|1-10 Test", steps = {
+        { index = 1, stepId = 5001 }, { index = 2, stepId = 5002, active = true } } } } })
+      WF:HandleSlash("note the arrow is off")
+      local note = events("note")[1]
+      assert.are.same({ "the arrow is off", "Test|Sub|1-10 Test#2", 5002 }, { note.tx, note.st, note.sid })
+      assert.is_nil(note.c)
+    end)
+  end)
+
+  describe("combat time", function()
+    local function combat_events()
+      local n = 0
+      for _, frame in ipairs(wow.frames()) do
+        if frame._events.PLAYER_REGEN_DISABLED or frame._events.PLAYER_REGEN_ENABLED then n = n + 1 end
+      end
+      return n
+    end
+
+    it("writes one combat event at the end with its seconds and start", function()
+      load()
+      wow.advance(100)
+      wow.set_combat(true) -- fires PLAYER_REGEN_DISABLED
+      assert.are.equal(0, #events("combat"))
+      wow.advance(12.34)
+      wow.set_combat(false) -- PLAYER_REGEN_ENABLED
+      local list = events("combat")
+      assert.are.equal(1, #list)
+      assert.are.same({ 12.3, 100, 112.3 }, { list[1].s, list[1].cs, list[1].t })
+      assert.is_nil(list[1].ct)
+      -- Nothing about the fight but its times.
+      local keys = {}
+      for key in pairs(list[1]) do keys[#keys + 1] = key end
+      table.sort(keys)
+      assert.are.same({ "cs", "k", "lv", "m", "n", "s", "t" }, keys)
+    end)
+
+    it("ignores an end without a start (a /reload during a fight)", function()
+      load()
+      wow.fire_event("PLAYER_REGEN_ENABLED")
+      assert.are.equal(0, #events("combat"))
+    end)
+
+    it("writes a pull open at logout as cut (ct), ending at the logout", function()
+      load()
+      wow.set_combat(true)
+      wow.advance(8)
+      wow.fire_event("PLAYER_LOGOUT")
+      local list = events("combat")
+      assert.are.equal(1, #list)
+      assert.are.same({ 8, true }, { list[1].s, list[1].ct })
+    end)
+
+    it("writes no duration for a pull over its limit, only a probe", function()
+      load()
+      wow.set_combat(true)
+      wow.advance(FieldLog.MAX_COMBAT_SECONDS + 1)
+      wow.set_combat(false)
+      assert.are.equal(0, #events("combat"))
+      local probe = events("probe")[1]
+      assert.are.same({ "fieldlog.combat", "info" }, { probe.id, probe.st })
+    end)
+
+    it("off: the option registers no combat events, and switching it applies at once", function()
+      load({ before = function() WF:SetOption("fieldlogCombat", false) end })
+      assert.are.equal(0, combat_events())
+      wow.set_combat(true)
+      wow.set_combat(false)
+      assert.are.equal(0, #events("combat"))
+      WF:SetOption("fieldlogCombat", true)
+      assert.are.equal(1, combat_events())
+      wow.set_combat(true)
+      WF:SetOption("fieldlogCombat", false) -- an open pull is forgotten
+      assert.are.equal(0, combat_events())
+      WF:SetOption("fieldlogCombat", true)
+      wow.set_combat(false)
+      assert.are.equal(0, #events("combat"))
+    end)
+
+    it("the module off registers nothing, whatever the option", function()
+      load({ release = true })
+      assert.is_true(WF:GetOption("fieldlogCombat"))
+      assert.are.equal(0, combat_events())
+      WF:SetOption("fieldlogCombat", true)
+      assert.are.equal(0, #wow.frames())
+    end)
+
+    it("changes no other behaviour: InCombatLockdown is never read", function()
+      local reads = 0
+      load({ before = function()
+        rawset(_G, "InCombatLockdown", function() reads = reads + 1 return true end)
+      end })
+      wow.fire_event("PLAYER_REGEN_DISABLED")
+      wow.advance(3)
+      wow.fire_event("PLAYER_REGEN_ENABLED")
+      WF:HandleSlash("note x")
+      assert.are.equal(0, reads)
+    end)
+  end)
+
+  describe("quest reward choice", function()
+    local function reward_api(choices)
+      return {
+        GetQuestID = function() return s.rewardQuest end,
+        GetNumQuestChoices = function() return #choices end,
+        GetQuestItemLink = function(kind, i)
+          local id = kind == "choice" and choices[i]
+          return id and ("|cffffffff|Hitem:%d::::::::5:::::::|h[Fixture]|h|r"):format(id) or nil
+        end,
+        GetQuestReward = function() s.rewardCalls = (s.rewardCalls or 0) + 1 end,
+      }
+    end
+
+    local function load_with(choices, options)
+      options = options or {}
+      local before = options.before
+      options.before = function()
+        for name, value in pairs(reward_api(choices)) do
+          rawset(_G, name, value)
+          wow.track(name)
+        end
+        if before then before() end
+      end
+      load(options)
+      s.rewardQuest = 99001
+    end
+
+    it("adds the chosen index, item ID and offered IDs to quest_turnin", function()
+      load_with({ 80001, 80002, 80003 })
+      _G.GetQuestReward(2) -- the player's click
+      assert.are.equal(1, s.rewardCalls) -- the original still runs
+      wow.fire_event("QUEST_TURNED_IN", 99001, 450, 75)
+      local turnin = events("quest_turnin")[1]
+      assert.are.same({ 2, 80002 }, { turnin.ch, turnin.ci })
+      assert.are.same({ 80001, 80002, 80003 }, turnin.ro)
+    end)
+
+    it("records no choice for a quest without choices or a stale choice", function()
+      load_with({})
+      _G.GetQuestReward(1)
+      wow.fire_event("QUEST_TURNED_IN", 99001, 450, 75)
+      assert.is_nil(events("quest_turnin")[1].ch)
+      assert.is_nil(events("quest_turnin")[1].ro)
+    end)
+
+    it("hooks GetQuestReward once, as a post-hook, and does nothing while off", function()
+      load_with({ 80001, 80002 })
+      assert.are.same({ "GetQuestReward" }, wow.hooks())
+      WF:SetEnabled("fieldlog", false)
+      local reads = 0
+      rawset(_G, "GetQuestID", function() reads = reads + 1 return 99001 end)
+      _G.GetQuestReward(1)
+      assert.are.equal(0, reads) -- returns at once with nobody subscribed
+      WF:SetEnabled("fieldlog", true)
+      assert.are.same({ "GetQuestReward" }, wow.hooks()) -- not hooked twice
+      _G.GetQuestReward(1)
+      assert.are.equal(1, reads)
+    end)
+
+    it("installs no hook while the module is off", function()
+      load_with({ 80001 }, { release = true })
+      assert.are.same({}, wow.hooks())
+    end)
+
+    it("records a giver-frame contact for the step events", function()
+      load_with({ 80001, 80002 })
+      assert.is_nil(FieldLog.ContactAt(99001))
+      wow.advance(5)
+      _G.GetQuestReward(2)
+      assert.are.equal(5, FieldLog.ContactAt(99001))
+      s.questShown = true
+      wow.fire_event("QUEST_ACCEPTED", 99002)
+      assert.are.equal(5, FieldLog.ContactAt(99002))
+      s.questShown = false
+      wow.fire_event("QUEST_ACCEPTED", 99003)
+      assert.is_nil(FieldLog.ContactAt(99003))
+      wow.advance(61)
+      assert.is_nil(FieldLog.ContactAt(99001))
     end)
   end)
 end)

@@ -179,6 +179,39 @@ test("times continue across a resumed run; segments and path restart there", () 
   assert.equal(pathLength(events), 60);
 });
 
+test("combat: pulls, combat minutes and share per segment, a fight split across a level-up", () => {
+  const ev = (n: number, k: string, t: number, extra: Record<string, unknown> = {}) => ({ n, k, t, ...extra }) as LogEvent;
+  // In write order: the fight that spans the level-up (5 s before it, 5 s after) is written at its end.
+  const ordered = [
+    ev(1, "rec_start", 0, { ep: 1000, xt: 0, lv: 5, zn: "A" }),
+    ev(2, "combat", 60, { s: 30, cs: 30, xt: 100 }),
+    ev(3, "level", 120, { lv: 6, nl: 6, xt: 200 }),
+    ev(4, "combat", 125, { s: 10, cs: 115, xt: 200 }),
+    ev(5, "rec_stop", 240, { xt: 300, why: "player" }),
+  ];
+  const segs = segments(ordered);
+  assert.deepEqual(segs.map((s) => [s.n, s.seconds, s.pulls, s.combat]), [[1, 120, 1, 35], [3, 120, 1, 5]]);
+  const rec = { source: "x.lua", installId: "abc123", events: ordered };
+  const report = buildReport(rec, buildDraft(rec));
+  assert.match(report, /\| 1 \| #1 \| 5 \| A \| 2\.0 \| 200 \| 6000 \| 1 \| 0\.6 \| 29\.2% \|/);
+  assert.match(report, /\| 2 \| #3 \| 6 \| A \| 2\.0 \| 100 \| 3000 \| 1 \| 0\.1 \| 4\.2% \|/);
+  // Without combat events the columns stay empty and the report says why.
+  assert.match(buildReport(recording(), buildDraft(recording())), /No combat events in this recording/);
+});
+
+test("flights: an unconfirmed landing is marked in the draft and kept out of the flight timing", () => {
+  const rec = recording();
+  const events = rec.events.map((e) => ({ ...e })) as LogEvent[];
+  const flight = events.find((e) => e.k === "flight")!;
+  const report = buildReport(rec, buildDraft(rec));
+  assert.match(report, /\| 501 -> 502 \| Fixture Port, Other Zone \| 1 \| 0 \| 80 \| - \| #10 \|/);
+  flight.uc = true;
+  const unconfirmed = { ...rec, events };
+  const draft = buildDraft(unconfirmed);
+  assert.match(draft.lua, /\.fly Fixture Port -- rec #10 flight\n {4}-- flight landing unconfirmed \(uc\): its duration is not used as a flight time \(rec #10\)\n/);
+  assert.match(buildReport(unconfirmed, draft), /\| 501 -> 502 \| Fixture Port, Other Zone \| 1 \| 1 \(#10\) \| - \| - \| #10 \|/);
+});
+
 test("parseArgs", () => {
   assert.equal(parseArgs([]), "give a SavedVariables file");
   assert.equal(parseArgs(["a", "b"]), "more than one input file (a, b)");

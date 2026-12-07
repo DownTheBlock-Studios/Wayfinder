@@ -242,5 +242,57 @@ describe("Modules/EventWriter.lua", function()
       assert.is_true(EW.IsSecret(SECRET))
       assert.is_false(EW.IsSecret(1))
     end)
+
+    it("names the first active step that is not sticky or a tip", function()
+      load()
+      assert.is_nil(EW.ActiveStep(nil))
+      local guide = { key = "Test|Sub|1-10 Test", steps = {
+        { index = 1, stepId = 5001 },
+        { index = 2, stepId = 5002, active = true, sticky = true },
+        { index = 3, stepId = 5003, active = true, tip = true },
+        { index = 4, stepId = 5004, active = true },
+        { index = 5, stepId = 5005, active = true },
+      } }
+      local st, sid = EW.ActiveStep(guide)
+      assert.are.equal("Test|Sub|1-10 Test#4", st)
+      assert.are.equal(5004, sid)
+      guide.steps[4].active, guide.steps[5].active = nil, nil
+      assert.is_nil(EW.ActiveStep(guide))
+      guide.key = nil
+      guide.steps[1].active = true
+      assert.is_nil(EW.ActiveStep(guide))
+    end)
+  end)
+
+  describe("combat clock", function()
+    it("gives start and seconds of a pull, keeps the first start, and forgets on Reset", function()
+      load()
+      local clock = EW.CombatClock(1800)
+      assert.is_nil(clock:Stop(10)) -- no open pull: nothing
+      clock:Start(100)
+      clock:Start(105) -- a second start keeps the first
+      assert.are.equal(100, clock:Open())
+      local start, seconds, tooLong = clock:Stop(112.34)
+      assert.are.same({ 100, 12.3 }, { start, seconds })
+      assert.is_nil(tooLong)
+      assert.is_nil(clock:Open())
+      assert.is_nil(clock:Stop(120)) -- closed once only
+      clock:Start(200)
+      clock:Reset()
+      assert.is_nil(clock:Stop(210))
+    end)
+
+    it("gives no duration for a pull over its limit, and ignores secret times", function()
+      load()
+      local clock = EW.CombatClock(60)
+      clock:Start(0)
+      local start, seconds, tooLong = clock:Stop(61)
+      assert.are.same({ 0, true }, { start, tooLong })
+      assert.is_nil(seconds)
+      clock:Start(SECRET)
+      assert.is_nil(clock:Open())
+      clock:Start(5)
+      assert.is_nil(clock:Stop(SECRET))
+    end)
   end)
 end)

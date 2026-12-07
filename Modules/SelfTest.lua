@@ -209,6 +209,10 @@ local API_PATHS = {
     "C_Spell.GetSpellCooldownDuration", "C_Secrets", "issecretvalue",
     -- Misc engine dependencies.
     "C_AddOns.IsAddOnLoaded", "C_Timer.NewTicker", "TooltipDataProcessor", "EditModeManagerFrame",
+    -- Reward choice (G4, Modules/RewardHook.lua) and the quest frame reads behind it.
+    "hooksecurefunc", "GetQuestID", "GetNumQuestChoices", "GetQuestItemLink",
+    -- Quick notes target ID and the flight landing test (G6).
+    "UnitGUID", "UnitOnTaxi",
     -- Old globals the wiki does not list for Forever (absence expected).
     "GetSpellPowerCost", "GetItemStats", "GetSpellInfo",
 }
@@ -704,6 +708,44 @@ probe("modules.wayfinder", "modules", function()
         list[#list + 1] = { id = id, enabled = WF:IsEnabled(id), toggle = WF:GetToggle(id) }
     end
     return "info", { development = WF.isDevelopment, version = WF.version, modules = list }
+end)
+
+-- logging ---------------------------------------------------------------------------
+-- What the Field log, Recorder and Quick notes rely on (2026-12-07).
+
+-- G4: the GetQuestReward post-hook is in place (installed on the first
+-- enable of the Field log or the first recording). Reports state only.
+probe("logging.rewardHook", "logging", function()
+    local hook = WF.RewardHook
+    if not hook then return "missing", nil, "Modules/RewardHook.lua not loaded" end
+    local status = hook.Status()
+    if status.installed then return "pass", status end
+    if status.missing then return "fail", status, "missing " .. tostring(status.missing) end
+    return "info", status, "not installed yet: turn on the Field log or start a recording"
+end)
+
+-- Quick notes: the target's GUID parses to a creature or object ID (target
+-- an NPC before /wf selftest). Only the kind is kept, never a name or state.
+probe("logging.targetGuid", "logging", function()
+    local writer = WF.EventWriter
+    local ok, guid = call("UnitGUID", "target")
+    if not ok then return guid == "missing" and "missing" or "fail", nil, tostring(guid) end
+    if anySecret(guid) then return "info", "secret", SECRET_DETAIL end
+    if guid == nil then return "skipped", nil, "no target" end
+    local kind = writer and writer.ParseGuid(guid)
+    return "info", { kind = kind or "not a creature or object" }
+end)
+
+-- Quick notes: the client templates its panel uses can be created (it falls
+-- back to plain frames when they cannot).
+probe("logging.noteTemplates", "logging", function()
+    local value = {}
+    for _, entry in ipairs({ { "EditBox", "InputBoxTemplate" }, { "Button", "UIPanelButtonTemplate" } }) do
+        local ok = pcall(scratchFrame, "template" .. entry[2], entry[1], entry[2])
+        value[entry[2]] = ok
+    end
+    local all = value.InputBoxTemplate and value.UIPanelButtonTemplate
+    return all and "pass" or "fail", value
 end)
 
 -- comm ------------------------------------------------------------------------------

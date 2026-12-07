@@ -19,7 +19,9 @@
 --   stream:Status() -> { count, cap, dropped, seq, full, policy }
 --   stream:Events() -> events oldest first   stream:Contains(event) -> bool
 -- Helpers (secret-safe): IsSecret, Call, Clean, Number, First, TrimUtf8,
--- Now, Round1, Level, Position, WorldPosition, OnTaxi, ParseGuid, Linearize.
+-- Now, Round1, Level, Position, WorldPosition, OnTaxi, ParseGuid,
+-- ActiveStep, Linearize; CombatClock(limit), a start/stop clock its owner
+-- feeds with PLAYER_REGEN_* times (it reads nothing itself).
 --
 -- Rules this file keeps: it creates no frames and registers no events; it
 -- reads no combat state; every value the client may mark "secret" passes the
@@ -214,6 +216,64 @@ function EventWriter.ParseGuid(guid)
     if unitType == "Creature" or unitType == "Vehicle" then return "c", tonumber(id) end
     if unitType == "GameObject" then return "o", tonumber(id) end
     return nil
+end
+
+--- The guide step a note refers to: st ("<guide key>#<step index>", the
+--- step id of Modules/FieldLogSteps.lua) and sid (the engine's step.stepId)
+--- of the first step of guide that the engine marks active and that is
+--- neither sticky nor a tip. nil without a guide or an active step.
+function EventWriter.ActiveStep(guide)
+    if type(guide) ~= "table" or type(guide.steps) ~= "table" or type(guide.key) ~= "string" then return nil end
+    for _, step in ipairs(guide.steps) do
+        if type(step) == "table" and step.active == true and not step.sticky and not step.tip
+                and type(step.index) == "number" then
+            return guide.key .. "#" .. step.index, number(step.stepId)
+        end
+    end
+    return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- Combat clock (docs/OPEN_QUESTIONS.md G2, approved by the owner 2026-12-07:
+-- combat start and end times only, for logging). The clock reads nothing:
+-- its owner feeds it the GetTime() of PLAYER_REGEN_DISABLED (Start) and
+-- PLAYER_REGEN_ENABLED (Stop). Nothing may branch on it but the writing of
+-- the combat event itself.
+
+local Clock = {}
+Clock.__index = Clock
+
+--- Open a pull at time at. A second Start while one is open keeps the first.
+function Clock:Start(at)
+    if self.start == nil then self.start = number(at) end
+end
+
+--- Close the open pull at time at. Returns its start and its seconds (0.1),
+--- and true as a third value when it ran longer than the clock's limit
+--- (seconds is then nil). Returns nil without an open pull.
+function Clock:Stop(at)
+    local start = self.start
+    self.start = nil
+    at = number(at)
+    if start == nil or at == nil then return nil end
+    local seconds = round1(math.max(0, at - start))
+    if seconds > self.limit then return start, nil, true end
+    return start, seconds
+end
+
+--- Forget an open pull without a result.
+function Clock:Reset()
+    self.start = nil
+end
+
+--- The start of the open pull, or nil.
+function Clock:Open()
+    return self.start
+end
+
+--- A new combat clock; a pull longer than limit seconds gives no duration.
+function EventWriter.CombatClock(limit)
+    return setmetatable({ limit = tonumber(limit) or math.huge }, Clock)
 end
 
 -- ---------------------------------------------------------------------------

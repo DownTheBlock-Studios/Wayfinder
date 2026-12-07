@@ -4,7 +4,9 @@
 //
 // Step sections (coordinate drift, quests never offered, manual ticks and
 // skips, slowest steps, travel, deaths) read the step events of
-// Modules/FieldLogSteps.lua; see walkSteps and coordinateDrift below.
+// Modules/FieldLogSteps.lua; see walkSteps and coordinateDrift below. Time in
+// combat reads the combat events and quest reward choices the ch, ci, ro
+// fields of quest_turnin (both Modules/FieldLog.lua, 2026-12-07).
 //
 // Matching rules:
 //   * Events are ordered by linearising the ring buffer (head, count, cap);
@@ -68,8 +70,29 @@ export interface ReportInput {
 export const NO_DATA = "_No data at this stage: needs events the field log does not record yet (FIELD_LOG section 3)._";
 /** A step completed farther than this from its goto target is listed as coordinate drift. */
 export const DRIFT_YARDS = 25;
-/** One drifted completion is enough for a proposed edit only at this distance or more. */
-export const CLEAR_MARGIN_YARDS = 75;
+/**
+ * Accept and turn-in steps completed with the quest-giver frame open (step_done
+ * fo, the player stood at the NPC or object): one sample this far off is enough
+ * for a proposed edit.
+ */
+export const FRAME_OPEN_DRIFT_YARDS = 20;
+/** Any other single drifted sample never proposes an edit; at this distance or more it is listed for review. */
+export const SINGLE_REVIEW_YARDS = 75;
+/** Samples agree when every pair is at most this far apart (step_done wx, wy). */
+export const AGREE_YARDS = 15;
+/** Without a frame-open sample, a proposal needs this many agreeing drifted samples. */
+export const MIN_AGREEING_SAMPLES = 2;
+/**
+ * Majority rule (owner, 2026-12-07): without frame-open evidence, drifted
+ * completions must outnumber the step's completions that were on target.
+ * Frame-open samples follow the same idea among themselves: those at
+ * FRAME_OPEN_DRIFT_YARDS or more must outnumber the frame-open ones under it.
+ */
+export const REQUIRE_DRIFT_MAJORITY = true;
+/** Step kinds (step_show kd) completed at an NPC or object. */
+export const FRAME_KINDS = new Set(["accept", "turnin"]);
+/** At most this many steps are listed in the combat-time-by-step table. */
+export const COMBAT_STEPS_MAX = 25;
 /** xp events are written up to ~1.5 s after the gain (FieldLog holds and coalesces them). */
 export const XP_LAG_SECONDS = 2;
 /** Steps with less logged time than this are left out of the slowest-steps ranking. */
@@ -449,43 +472,111 @@ const splitStep = (st: string): { key: string; index: string } => {
 export interface Drift {
   st: string;
   label: string;
+  kind?: string; // step_show kd
   target?: { m: number; x?: number; y?: number; gn?: number; show: LogEvent };
   samples: LogEvent[]; // step_done events with a distance
-  drifted: LogEvent[]; // the ones over DRIFT_YARDS
-  proposal?: { m: number; x: number; y: number; from: LogEvent[] };
+  drifted: LogEvent[]; // over DRIFT_YARDS, or frame-open samples of FRAME_OPEN_DRIFT_YARDS or more
+  proposal?: { m: number; x: number; y: number; from: LogEvent[]; basis: "frame-open" | "agreeing" };
   reason?: string; // why no edit is proposed
 }
 
-/** Coordinate drift per step, with a proposed position when the evidence is enough. */
+const hasWorld = (e: LogEvent): boolean => num(e.wx) !== undefined && num(e.wy) !== undefined;
+const yardsApart = (a: LogEvent, b: LogEvent): number => Math.hypot(num(a.wx)! - num(b.wx)!, num(a.wy)! - num(b.wy)!);
+
+/**
+ * The largest set of samples (each with wx, wy) in which every pair is at
+ * most AGREE_YARDS apart: for each seed, the samples within AGREE_YARDS of it,
+ * pruned farthest-from-seed first until every pair agrees. Ties go to the
+ * earliest seed. Undefined when the largest set is smaller than min.
+ */
+export function agreeingSamples(samples: LogEvent[], min: number): LogEvent[] | undefined {
+  let best: LogEvent[] = [];
+  const placed = samples.filter(hasWorld).sort((a, b) => a.n - b.n);
+  for (const seed of placed) {
+    const group = placed.filter((e) => yardsApart(seed, e) <= AGREE_YARDS).sort((a, b) => yardsApart(seed, a) - yardsApart(seed, b) || a.n - b.n);
+    while (group.some((a) => group.some((b) => yardsApart(a, b) > AGREE_YARDS))) group.pop();
+    if (group.length > best.length) best = group;
+  }
+  return best.length >= min ? best.sort((a, b) => a.n - b.n) : undefined;
+}
+
+/**
+ * Coordinate drift per step, with a proposed position when the evidence is
+ * enough (docs/OPEN_QUESTIONS.md G3, owner's rule of 2026-12-07):
+ *   * an accept or turn-in step (step_show kd) whose completion was recorded
+ *     with the quest-giver frame open (step_done fo): one sample of
+ *     FRAME_OPEN_DRIFT_YARDS or more is enough when such samples outnumber
+ *     the frame-open samples under it (REQUIRE_DRIFT_MAJORITY; otherwise
+ *     "frame-open samples conflict, review"); several must agree;
+ *   * any other step: a single sample never proposes an edit (at
+ *     SINGLE_REVIEW_YARDS or more it is listed as "single sample, review");
+ *     a proposal needs MIN_AGREEING_SAMPLES or more drifted samples, the
+ *     majority of the step's completions, that agree within AGREE_YARDS
+ *     (step_done wx, wy).
+ * The step must have one goto target and the samples must be on its map.
+ */
 export function coordinateDrift(dones: LogEvent[], shows: Map<string, LogEvent>): Drift[] {
   const out: Drift[] = [];
   const byStep = groupBy(dones.filter((e) => num(e.d) !== undefined && str(e.st)), (e) => str(e.st)!);
   for (const [st, samples] of byStep) {
-    const drifted = samples.filter((e) => num(e.d)! > DRIFT_YARDS);
-    if (!drifted.length) continue;
     const show = shows.get(st);
+    const kind = str(show?.kd);
+    const frameKind = kind !== undefined && FRAME_KINDS.has(kind);
+    const frameOpen = frameKind ? samples.filter((e) => e.fo === true && num(e.d)! >= FRAME_OPEN_DRIFT_YARDS) : [];
+    const frameNear = frameKind ? samples.filter((e) => e.fo === true && num(e.d)! < FRAME_OPEN_DRIFT_YARDS) : [];
+    const drifted = samples.filter((e) => num(e.d)! > DRIFT_YARDS || frameOpen.includes(e));
+    if (!drifted.length) continue;
     const gm = num(show?.gm);
     const drift: Drift = {
       st,
       label: show ? (str(show.lb) ?? (num(show.lb) !== undefined ? String(num(show.lb)) : "")) : "",
+      ...(kind !== undefined ? { kind } : {}),
       samples,
       drifted,
     };
     if (show && gm !== undefined) drift.target = { m: gm, x: num(show.gx), y: num(show.gy), gn: num(show.gn), show };
-    const majority = drifted.length > samples.length - drifted.length;
-    const enough = (drifted.length >= 2 && majority) ||
-      (drifted.length === 1 && samples.length === 1 && num(drifted[0]!.d)! >= CLEAR_MARGIN_YARDS);
-    const onMap = drifted.filter((e) => num(e.m) === gm && num(e.x) !== undefined && num(e.y) !== undefined);
+    const onMap = (list: LogEvent[]) => list.every((e) => num(e.m) === gm && num(e.x) !== undefined && num(e.y) !== undefined);
+    let from: LogEvent[] | undefined;
+    let basis: "frame-open" | "agreeing" = "agreeing";
     if (!drift.target) drift.reason = "no step_show with a goto target";
     else if (drift.target.gn !== 1) drift.reason = `${drift.target.gn ?? "?"} goto targets: ambiguous`;
-    else if (!enough) drift.reason = `not enough evidence (needs 2 drifted samples as the majority, or one of ${CLEAR_MARGIN_YARDS}+ yd)`;
-    else if (onMap.length !== drifted.length) drift.reason = "completed on another map than the target's";
-    else {
+    else if (frameOpen.length) {
+      basis = "frame-open";
+      if (REQUIRE_DRIFT_MAJORITY && frameOpen.length <= frameNear.length) {
+        // Other visits at the frame completed on target: the evidence conflicts.
+        drift.reason = `frame-open samples conflict, review (${frameOpen.length} at ${FRAME_OPEN_DRIFT_YARDS}+ yd, ${frameNear.length} under; majority rule)`;
+      } else {
+        // Several drifted frame-open samples with world positions must all agree.
+        const placed = frameOpen.filter(hasWorld);
+        from = placed.length >= 2 ? agreeingSamples(placed, placed.length) : frameOpen;
+        if (!from) drift.reason = `frame-open samples disagree (over ${AGREE_YARDS} yd apart)`;
+      }
+    } else {
+      const unknown = kind === undefined ? "; step kind unknown (no kd on step_show)" : "";
+      const onTarget = samples.length - drifted.length;
+      const majority = drifted.length > onTarget;
+      if (drifted.length === 1) {
+        drift.reason = num(drifted[0]!.d)! >= SINGLE_REVIEW_YARDS ? `single sample, review${unknown}` : `single sample${unknown}`;
+      } else if (REQUIRE_DRIFT_MAJORITY && !majority) {
+        drift.reason = `drifted completions are not the majority (${drifted.length} drifted, ${onTarget} on target; majority rule)`;
+      } else if (drifted.filter(hasWorld).length < MIN_AGREEING_SAMPLES) {
+        drift.reason = "no world positions (step_done wx, wy) to check that the samples agree";
+      } else {
+        from = agreeingSamples(drifted, MIN_AGREEING_SAMPLES);
+        if (!from) drift.reason = `no ${MIN_AGREEING_SAMPLES} samples within ${AGREE_YARDS} yd of each other`;
+      }
+    }
+    if (from && !onMap(from)) {
+      drift.reason = "completed on another map than the target's";
+      from = undefined;
+    }
+    if (from) {
       drift.proposal = {
         m: gm!,
-        x: round1(median(onMap.map((e) => num(e.x)!))),
-        y: round1(median(onMap.map((e) => num(e.y)!))),
-        from: onMap,
+        x: round1(median(from.map((e) => num(e.x)!))),
+        y: round1(median(from.map((e) => num(e.y)!))),
+        from,
+        basis,
       };
     }
     out.push(drift);
@@ -623,14 +714,17 @@ export function buildReport(input: ReportInput): Report {
   const drifts = coordinateDrift(dones, shows);
   const driftFindings = drifts.map((d) => {
     const target = d.target ? `${d.target.m} ${fmt(d.target.x ?? 0)}, ${fmt(d.target.y ?? 0)}` : "?";
-    const proposed = d.proposal ? `${d.proposal.m} ${fmt(d.proposal.x)}, ${fmt(d.proposal.y)}` : `- (${d.reason})`;
+    const proposed = d.proposal
+      ? `${d.proposal.m} ${fmt(d.proposal.x)}, ${fmt(d.proposal.y)}${d.proposal.basis === "frame-open" ? " (frame open)" : ""}`
+      : `- (${d.reason})`;
     const distances = d.drifted.map((e) => num(e.d)!);
-    return finding(`drift:${d.st}`, [d.st, d.label, target, String(d.samples.length), String(d.drifted.length),
-      fmt(round1(median(distances))), proposed, evRef(d.drifted, 8)]);
+    const frameOpen = d.drifted.filter((e) => e.fo === true).length;
+    return finding(`drift:${d.st}`, [d.st, d.label, d.kind ?? "?", target, String(d.samples.length), String(d.drifted.length),
+      String(frameOpen), fmt(round1(median(distances))), proposed, evRef(d.drifted, 8)]);
   });
-  out.push(...table(["Step", "Label", "Target (map x, y)", "Completions", `Over ${DRIFT_YARDS} yd`, "Median yd",
+  out.push(...table(["Step", "Label", "Kind", "Target (map x, y)", "Completions", "Drifted", "Frame open", "Median yd",
     "Proposed (median position)", "Events"], driftFindings, dones.length ? "None." : "No step_done events."));
-  out.push(`Distances are in yards from the step's goto target at completion (step_done d). An edit is proposed only for a step with one goto target, when the drifted completions are on the target's map and are at least two and the majority, or one of ${CLEAR_MARGIN_YARDS}+ yd; it goes into the .patch.md file.`, "");
+  out.push(`Distances are in yards from the step's goto target at completion (step_done d). Listed: completions over ${DRIFT_YARDS} yd, and completions of accept or turn-in steps recorded with the quest-giver frame open (step_done fo) at ${FRAME_OPEN_DRIFT_YARDS}+ yd. An edit is proposed only for a step with one goto target and samples on the target's map: for an accept or turn-in step, one frame-open sample of ${FRAME_OPEN_DRIFT_YARDS}+ yd is enough when such samples outnumber the frame-open ones under ${FRAME_OPEN_DRIFT_YARDS} yd (otherwise "frame-open samples conflict, review"; several must agree within ${AGREE_YARDS} yd); for any other step a single sample never is (at ${SINGLE_REVIEW_YARDS}+ yd it is marked "single sample, review"), and ${MIN_AGREEING_SAMPLES}+ drifted samples must agree within ${AGREE_YARDS} yd of each other (step_done wx, wy) and, by the majority rule, outnumber the completions on target. Logs written before 2026-12-07 have no fo, wx or wy, so their samples never propose an edit. Proposals go into the .patch.md file.`, "");
 
   out.push("### Quests never offered", "");
   const absentEvents = eventsOf(sessions, "quest_absent");
@@ -705,12 +799,13 @@ export function buildReport(input: ReportInput): Report {
   const notes = eventsOf(sessions, "note");
   if (!notes.length) out.push("None.", "");
   else {
-    out.push("| Event | Where | Level | Map | Note |", "|---|---|---|---|---|");
+    out.push("| Event | Where | Level | Map | Step | Tag | Target | Note |", "|---|---|---|---|---|---|---|---|");
     for (const { session, event } of notes) {
       const pos = num(event.x) !== undefined ? ` ${fmt(num(event.x)!)}, ${fmt(num(event.y) ?? 0)}` : "";
-      out.push(`| #${event.n} | ${where(session, event)} | ${num(event.lv) ?? "?"} | ${num(event.m) ?? "?"}${pos} | ${esc(str(event.tx) ?? "")} |`);
+      const target = num(event.c) !== undefined ? `NPC ${num(event.c)}` : num(event.o) !== undefined ? `object ${num(event.o)}` : "";
+      out.push(`| #${event.n} | ${where(session, event)} | ${num(event.lv) ?? "?"} | ${num(event.m) ?? "?"}${pos} | ${esc(str(event.st) ?? "")} | ${esc(str(event.tg) ?? "")} | ${target} | ${esc(str(event.tx) ?? "")} |`);
     }
-    out.push("");
+    out.push("", "Step: the guide step active when the note was written; Tag: the Quick notes preset (spot = wrong spot, unclear, hard = too hard, missing = quest missing, faster = faster way, bug); Target: the targeted NPC or object.", "");
   }
 
   // 3. Pace --------------------------------------------------------------------------
@@ -750,6 +845,44 @@ export function buildReport(input: ReportInput): Report {
     out.push("");
   }
   out.push("Planned level bands: not compared yet (no plan data in the repo).", "");
+
+  out.push("### Time in combat", "");
+  const combats = eventsOf(sessions, "combat").filter(({ event }) => num(event.s) !== undefined);
+  if (!combats.length) out.push("No combat events (written since 2026-12-07 when the field log's \"Record time in combat\" option is on).", "");
+  else {
+    const share = (part: number, whole: number): string => (whole > 0 ? `${fmt(round1((part * 100) / whole))}%` : "-");
+    const sum = (items: Located[]): number => items.reduce((n, { event }) => n + num(event.s)!, 0);
+    out.push("By session:", "", "| Session | Date | Pulls | Time in combat | Time logged | Share |", "|---|---|---|---|---|---|");
+    for (const r of rows) {
+      const mine = combats.filter((c) => c.session === r.session);
+      if (!mine.length) continue;
+      out.push(`| ${r.session.index} | ${r.session.date ?? "?"} | ${mine.length} | ${fmt(round1(sum(mine)))} s | ${duration(r.seconds)} | ${share(sum(mine), r.seconds)} |`);
+    }
+    out.push("", "By level (the level when the fight ended):", "", "| Level | Pulls | Time in combat | Time at level (logged) | Share |", "|---|---|---|---|---|");
+    for (const [lv, items] of [...groupBy(combats, ({ event }) => String(num(event.lv) ?? "?"))].sort(([a], [b]) => Number(a) - Number(b))) {
+      const atLevel = levels.get(Number(lv))?.seconds ?? 0;
+      out.push(`| ${lv} | ${items.length} | ${fmt(round1(sum(items)))} s | ${duration(atLevel)} | ${share(sum(items), atLevel)} |`);
+    }
+    const stepSeconds = new Map<string, number>();
+    for (const v of visits) {
+      const s = num(v.close?.s);
+      if (s !== undefined) stepSeconds.set(v.st, (stepSeconds.get(v.st) ?? 0) + s);
+    }
+    const byStep = [...groupBy(combats, ({ session, event }) => stepAt(session, event) || "(no step open)")]
+      .map(([st, items]) => ({ st, items, seconds: sum(items) }))
+      .sort((a, b) => b.seconds - a.seconds || a.st.localeCompare(b.st));
+    out.push("", `By step (the step current when the fight ended; ${COMBAT_STEPS_MAX} with the most time in combat):`, "",
+      "| Step | Label | Pulls | Time in combat | Time on step | Share | Events |", "|---|---|---|---|---|---|---|");
+    for (const r of byStep.slice(0, COMBAT_STEPS_MAX)) {
+      const onStep = stepSeconds.get(r.st);
+      out.push(`| ${esc(r.st)} | ${esc(labelOf(r.st))} | ${r.items.length} | ${fmt(round1(r.seconds))} s | ${onStep !== undefined ? `${fmt(round1(onStep))} s` : "-"} | ${onStep !== undefined ? share(r.seconds, onStep) : "-"} | ${evRef(r.items.map((i) => i.event))} |`);
+    }
+    const cut = combats.filter(({ event }) => event.ct === true);
+    out.push("");
+    if (cut.length) out.push(`${cut.length} fight(s) were cut by a logout or /reload (ct) and count up to that moment: ${evRef(cut.map((c) => c.event))}.`, "");
+    out.push("A fight is the time from PLAYER_REGEN_DISABLED to PLAYER_REGEN_ENABLED (combat event s); nothing else about it is logged. The part of a fight after a /reload, and a fight over 30 minutes (no end seen), are not counted.", "");
+  }
+
   out.push("### Ten slowest steps by XP per minute", "");
   const slow = [...groupBy(visits.filter((v) => !v.sticky && num(v.close?.s) !== undefined), (v) => v.st)].map(([st, list]) => {
     const seconds = list.reduce((n, v) => n + num(v.close!.s)!, 0);
@@ -775,14 +908,17 @@ export function buildReport(input: ReportInput): Report {
     ({ event }) => `${num(event.fr) ?? "?"} -> ${num(event.to) ?? "?"}`)];
   if (!flights.length) out.push("No flights.", "");
   else {
-    out.push("| Flight (node -> node) | Flights | Min s | Median s | Max s | Engine estimate s | Events |", "|---|---|---|---|---|---|---|");
+    out.push("| Flight (node -> node) | Flights | Unconfirmed | Min s | Median s | Max s | Engine estimate s | Events |", "|---|---|---|---|---|---|---|---|");
     for (const [leg, items] of flights) {
-      const seconds = items.map((i) => num(i.event.s)).filter((v): v is number => v !== undefined);
+      // Legs whose landing could not be confirmed (uc) are counted but kept out of the timing.
+      const unconfirmed = items.filter((i) => i.event.uc === true);
+      const seconds = items.filter((i) => i.event.uc !== true).map((i) => num(i.event.s)).filter((v): v is number => v !== undefined);
       const estimates = [...new Set(items.map((i) => num(i.event.es)).filter((v): v is number => v !== undefined))].sort((a, b) => a - b);
       const stats = seconds.length ? [Math.min(...seconds), median(seconds), Math.max(...seconds)].map((v) => fmt(round1(v))) : ["-", "-", "-"];
-      out.push(`| ${leg} | ${items.length} | ${stats.join(" | ")} | ${estimates.join(", ") || "-"} | ${evRef(items.map((i) => i.event))} |`);
+      const uc = unconfirmed.length ? `${unconfirmed.length} (${evRef(unconfirmed.map((i) => i.event))})` : "0";
+      out.push(`| ${leg} | ${items.length} | ${uc} | ${stats.join(" | ")} | ${estimates.join(", ") || "-"} | ${evRef(items.map((i) => i.event))} |`);
     }
-    out.push("");
+    out.push("Unconfirmed: legs whose landing the client could not confirm (travel uc, UnitOnTaxi unreadable); their seconds are left out of min, median and max.", "");
   }
   const hearths = [...groupBy(travel.filter(({ event }) => event.kd === "hearth"), ({ event }) => str(event.to) ?? "?")];
   if (hearths.length) {
@@ -800,7 +936,23 @@ export function buildReport(input: ReportInput): Report {
   out.push(...table(["Step", "Label", "Deaths", "Level", "Events"], deathFindings, "None."));
 
   // 4. Choices -------------------------------------------------------------------------
-  out.push("## 4. Choices", "", NO_DATA, "");
+  out.push("## 4. Choices", "");
+  out.push("### Quest reward choices", "");
+  const ids = (v: unknown): number[] => luaArray(v).map((x) => num(x) ?? 0);
+  const picked = turnins.filter(({ event }) => num(event.ch) !== undefined && ids(event.ro).length > 1);
+  if (!picked.length) out.push("None recorded (quest_turnin ch, from the GetQuestReward hook since 2026-12-07).", "");
+  else {
+    out.push("| Quest | Offered item IDs | Chosen | Chosen item | Times | Player level | Events |", "|---|---|---|---|---|---|---|");
+    const groups = groupBy(picked, ({ event }) => `${String(num(event.q) ?? 0).padStart(9, "0")}\u0000${ids(event.ro).join(",")}\u0000${num(event.ch)}`);
+    for (const items of groups.values()) {
+      const e = items[0]!.event;
+      const levels = [...new Set(items.map((i) => num(i.event.lv)).filter((v): v is number => v !== undefined))].sort((a, b) => a - b);
+      const offered = ids(e.ro);
+      out.push(`| ${num(e.q) ?? "?"} | ${offered.length ? offered.join(", ") : "-"} | ${num(e.ch)} of ${offered.length || "?"} | ${num(e.ci) ?? "-"} | ${items.length} | ${levels.join(", ")} | ${evRef(items.map((i) => i.event))} |`);
+    }
+    out.push("", "Item IDs as the client gave them in the item links; 0 is a link that could not be read. A quest with one or no choice is not listed.", "");
+  }
+  out.push("### Optional tasks, gear hunts, talents", "", NO_DATA, "");
 
   // 5. Research reconciliation ---------------------------------------------------------
   out.push("## 5. Research reconciliation", "");
@@ -850,7 +1002,7 @@ export function buildReport(input: ReportInput): Report {
     "",
   ];
   if (!proposals.length) {
-    patchLines.push(`None at this stage: no coordinate drift with enough evidence (two drifted completions as the majority, or one of ${CLEAR_MARGIN_YARDS}+ yd).`, "");
+    patchLines.push(`None at this stage: no coordinate drift with enough evidence (one frame-open accept or turn-in sample of ${FRAME_OPEN_DRIFT_YARDS}+ yd, or ${MIN_AGREEING_SAMPLES}+ drifted samples agreeing within ${AGREE_YARDS} yd).`, "");
   }
   for (const d of proposals) {
     const p = d.proposal!;
@@ -862,7 +1014,7 @@ export function buildReport(input: ReportInput): Report {
       "",
       `- Guide \`${key}\`, step ${index}.`,
       `- Current target: \`.goto ${t.m},${fmt(t.x ?? 0)},${fmt(t.y ?? 0)}\` (step_show #${t.show.n}).`,
-      `- Proposed: \`.goto ${p.m},${fmt(p.x)},${fmt(p.y)}\`, the median of ${p.from.length} completion position(s).`,
+      `- Proposed: \`.goto ${p.m},${fmt(p.x)},${fmt(p.y)}\`, the median of ${p.from.length} completion position(s)${p.basis === "frame-open" ? " recorded with the quest-giver frame open" : ` agreeing within ${AGREE_YARDS} yd`}.`,
       `- Evidence: step_done ${distances.join(", ")}.`,
       "",
     );

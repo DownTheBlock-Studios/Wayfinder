@@ -135,7 +135,12 @@ describe("Modules/FieldLogSteps.lua", function()
       for _, event in ipairs({ "PLAYER_DEAD", "PLAYER_CONTROL_GAINED", "PLAYER_LOGOUT" }) do
         assert.is_true(frame:IsEventRegistered(event), event)
       end
+      -- The field log's own combat-time events (its fieldlogCombat option) are
+      -- the only PLAYER_REGEN_* on the shared frame; the steps part adds none.
+      local combatEvents = {}
+      for _, event in ipairs(FieldLog.COMBAT_EVENTS) do combatEvents[event] = true end
       for event in pairs(frame._events) do
+        if combatEvents[event] then event = "" end
         assert.is_nil(event:find("REGEN", 1, true), event)
         assert.is_nil(event:find("COMBAT", 1, true), event)
         assert.is_nil(event:find("AURA", 1, true), event)
@@ -274,6 +279,89 @@ describe("Modules/FieldLogSteps.lua", function()
       local absent = events("quest_absent")
       assert.are.equal(1, #absent)
       assert.are.same({ st(1), 99001, "done" }, { absent[1].st, absent[1].q, absent[1].how })
+    end)
+
+    it("marks an accept step done at the quest giver's frame (fo) and keeps the world position", function()
+      load()
+      local shown = false
+      rawset(_G, "QuestFrame", { IsShown = function() return shown end })
+      wow.track("QuestFrame")
+      local step = guide.steps[1]
+      activate(step)
+      wow.advance(30)
+      s.wx, s.wy, s.instance = 130.04, 240.06, 0
+      shown = true
+      wow.fire_event("QUEST_ACCEPTED", 99001)
+      shown = false -- the frame closes on accept, before the queued completion
+      step.elements[1].completed = true
+      wow.advance(0.5)
+      send("RXP_STEP_COMPLETE", step, guide)
+      local done = events("step_done")[1]
+      assert.is_true(done.fo)
+      assert.are.same({ 130, 240.1, 50 }, { done.wx, done.wy, done.d })
+    end)
+
+    it("with fo, reports the position taken at the giver frame (A), not where the step closed (B)", function()
+      load()
+      local shown = false
+      rawset(_G, "QuestFrame", { IsShown = function() return shown end })
+      wow.track("QuestFrame")
+      local step = guide.steps[1]
+      activate(step)
+      s.wx, s.wy, s.instance, s.zx, s.zy = 103, 204, 0, 0.401, 0.502 -- A: 5 yards from the target
+      shown = true
+      wow.fire_event("QUEST_ACCEPTED", 99001)
+      shown = false
+      s.wx, s.wy, s.zx, s.zy = 400, 600, 0.7, 0.8 -- B: mounted and rode off before the step closed
+      wow.advance(8)
+      step.elements[1].completed = true
+      send("RXP_STEP_COMPLETE", step, guide)
+      local done = events("step_done")[1]
+      assert.is_true(done.fo)
+      assert.are.same({ 5, 103, 204, 40.1, 50.2, 9001 }, { done.d, done.wx, done.wy, done.x, done.y, done.m })
+      -- Without a contact the position is the one at the close.
+      deactivate(step)
+      step.elements[1].completed = nil
+      wow.advance(20)
+      activate(step)
+      step.elements[1].completed = true
+      send("RXP_STEP_COMPLETE", step, guide)
+      local later = events("step_done")[2]
+      assert.is_nil(later.fo)
+      assert.are.same({ 400, 600, 70 }, { later.wx, later.wy, later.x })
+    end)
+
+    it("leaves fo out without a giver frame, after the contact window, and for other step kinds", function()
+      load()
+      local shown = false
+      rawset(_G, "QuestFrame", { IsShown = function() return shown end })
+      wow.track("QuestFrame")
+      local accept, complete = guide.steps[1], guide.steps[2]
+      activate(accept)
+      wow.fire_event("QUEST_ACCEPTED", 99001) -- no frame shown: a shared or item quest
+      accept.elements[1].completed = true
+      send("RXP_STEP_COMPLETE", accept, guide)
+      assert.is_nil(events("step_done")[1].fo)
+      deactivate(accept)
+      -- A contact older than the window does not count.
+      accept.elements[1].completed = nil
+      activate(accept)
+      shown = true
+      wow.fire_event("QUEST_ACCEPTED", 99001)
+      shown = false
+      wow.advance(11)
+      accept.elements[1].completed = true
+      send("RXP_STEP_COMPLETE", accept, guide)
+      assert.is_nil(events("step_done")[2].fo)
+      deactivate(accept)
+      -- A complete step never carries fo, even right after a contact for its quest.
+      activate(complete)
+      shown = true
+      wow.fire_event("QUEST_ACCEPTED", 99001)
+      shown = false
+      complete.elements[1].completed = true
+      send("RXP_STEP_COMPLETE", complete, guide)
+      assert.is_nil(events("step_done")[3].fo)
     end)
   end)
 

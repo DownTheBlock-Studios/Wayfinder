@@ -10,6 +10,13 @@
 // recorder stamped (m) as the map. Nothing is emitted that was not recorded:
 // a step that lacks a value is written commented out with
 // "DRAFT: missing <what>" and listed in the report.
+//
+// Since 2026-12-07: the recorder's reward choice (quest_turnin ch, from the
+// GetQuestReward hook or the engine) becomes the reward argument of
+// ".turnin <quest>,<reward>", the form upstream's parser already reads
+// (functions.lua:1345-1368); combat events give the XP report its pulls and
+// combat share; a flight leg whose landing was not confirmed (uc) is marked
+// in the draft and kept out of flight timing in the report.
 
 import { linearize, type LogEvent, type Obj, type ResearchRow } from "../analyze-log/analyze.ts";
 
@@ -235,6 +242,8 @@ export function buildDraft(rec: Recording): Draft {
         lines.push(dest ? `.fly ${dest}` : `.fly ?`);
         const lack = typeof p === "string" ? `${p} of the flight start` : !dest ? "flight destination name" : undefined;
         emit(e, lack ? { lines, missing: lack } : { lines });
+        // The client could not confirm the landing (UnitOnTaxi unreadable): the leg's seconds are not a flight time.
+        if (e.uc === true) note(e, "flight landing unconfirmed (uc): its duration is not used as a flight time");
         break;
       }
       case "hearth": {
@@ -297,12 +306,27 @@ export interface Segment {
   zone: string;
   seconds: number;
   xp?: number;
+  /** Seconds in combat inside the segment (combat events, clipped to it); only when the recording has combat events. */
+  combat?: number;
+  /** Fights that ended inside the segment. */
+  pulls?: number;
 }
 
-/** Segments split at rec_start, rec_stop, level and zone changes (map or zone text, not subzone). */
+/**
+ * Segments split at rec_start, rec_stop, level and zone changes (map or zone
+ * text, not subzone). When the recording has combat events (written at the
+ * end of a fight with its seconds s), each segment also gets the seconds in
+ * combat that overlap it and the number of fights that ended in it.
+ */
 export function segments(events: LogEvent[]): Segment[] {
   const abs = absoluteTimes(events);
   const out: Segment[] = [];
+  const spans: { start: number; end: number }[] = []; // abs times of each segment in out
+  const fights: { start: number; end: number }[] = [];
+  events.forEach((e, i) => {
+    const s = num(e.s);
+    if (e.k === "combat" && s !== undefined) fights.push({ start: abs[i]! - s, end: abs[i]! });
+  });
   let cur: { n: number; i: number; level?: number; zone: string; m?: number; xt0?: number; lastXt?: number; lastI: number } | undefined;
   let zone = "?";
   let map: number | undefined;
@@ -311,7 +335,10 @@ export function segments(events: LogEvent[]): Segment[] {
     const seconds = abs[endI]! - abs[cur.i]!;
     const xtEnd = endXt ?? cur.lastXt;
     const xp = cur.xt0 !== undefined && xtEnd !== undefined ? xtEnd - cur.xt0 : undefined;
-    if (seconds > 0) out.push({ n: cur.n, ...(cur.level !== undefined ? { level: cur.level } : {}), zone: cur.zone, seconds, ...(xp !== undefined ? { xp } : {}) });
+    if (seconds > 0) {
+      out.push({ n: cur.n, ...(cur.level !== undefined ? { level: cur.level } : {}), zone: cur.zone, seconds, ...(xp !== undefined ? { xp } : {}) });
+      spans.push({ start: abs[cur.i]!, end: abs[endI]! });
+    }
     cur = undefined;
   };
   const open = (i: number, e: LogEvent) => {
@@ -347,6 +374,19 @@ export function segments(events: LogEvent[]): Segment[] {
     if (xt !== undefined) cur.lastXt = xt;
   });
   if (cur) close((cur as { lastI: number }).lastI, undefined);
+  if (fights.length) {
+    out.forEach((seg, j) => {
+      const span = spans[j]!;
+      let combat = 0;
+      let pulls = 0;
+      for (const f of fights) {
+        combat += Math.max(0, Math.min(f.end, span.end) - Math.max(f.start, span.start));
+        if (f.end > span.start && f.end <= span.end) pulls++;
+      }
+      seg.combat = Math.round(combat * 10) / 10;
+      seg.pulls = pulls;
+    });
+  }
   return out;
 }
 
@@ -407,12 +447,15 @@ export function buildReport(rec: Recording, draft: Draft, research?: ResearchRow
   const segs = segments(events);
   if (!segs.length) out.push("No segment with a duration.", "");
   else {
-    out.push("| # | From event | Level | Zone | Minutes | XP | XP/h |", "|---|---|---|---|---|---|---|");
+    out.push("| # | From event | Level | Zone | Minutes | XP | XP/h | Pulls | Combat min | Combat share |", "|---|---|---|---|---|---|---|---|---|---|");
     segs.forEach((s, i) => {
       const xph = s.xp !== undefined ? String(Math.round((s.xp * 3600) / s.seconds)) : "";
-      out.push(`| ${i + 1} | #${s.n} | ${s.level ?? ""} | ${cell(clean(s.zone))} | ${minutes(s.seconds)} | ${s.xp ?? ""} | ${xph} |`);
+      const share = s.combat !== undefined ? `${Math.round((s.combat * 1000) / s.seconds) / 10}%` : "";
+      out.push(`| ${i + 1} | #${s.n} | ${s.level ?? ""} | ${cell(clean(s.zone))} | ${minutes(s.seconds)} | ${s.xp ?? ""} | ${xph} | ${s.pulls ?? ""} | ${s.combat !== undefined ? minutes(s.combat) : ""} | ${share} |`);
     });
     out.push("");
+    if (!segs.some((s) => s.combat !== undefined)) out.push("No combat events in this recording (the recorder writes them since 2026-12-07 when its \"Record time in combat\" option is on).", "");
+    else out.push("Combat: the seconds between PLAYER_REGEN_DISABLED and PLAYER_REGEN_ENABLED that fall inside the segment (combat events); a fight is counted as a pull in the segment where it ended.", "");
   }
 
   out.push("## 3. Time per quest (accept to turn-in)", "");
@@ -461,6 +504,28 @@ export function buildReport(rec: Recording, draft: Draft, research?: ResearchRow
       for (const r of untouched) out.push(`| ${r.tab} | ${r.row} | ${r.questId} | ${cell(r.title)} |`);
       out.push("");
     }
+  }
+
+  out.push("## 7. Flights", "");
+  const flights = events.filter((e) => e.k === "flight");
+  if (!flights.length) out.push("None.", "");
+  else {
+    out.push("| Leg (node -> node) | Destination | Flights | Unconfirmed | Median s (confirmed) | Engine estimate s | Events |", "|---|---|---|---|---|---|---|");
+    const legs = new Map<string, LogEvent[]>();
+    for (const e of flights) {
+      const key = `${num(e.fr) ?? "?"} -> ${num(e.to) ?? "?"}`;
+      legs.set(key, [...(legs.get(key) ?? []), e]);
+    }
+    for (const [leg, list] of [...legs].sort(([a], [b]) => a.localeCompare(b))) {
+      // Unconfirmed landings (uc) are listed but kept out of the timing.
+      const confirmed = list.filter((e) => e.uc !== true).map((e) => num(e.s)).filter((v): v is number => v !== undefined).sort((a, b) => a - b);
+      const mid = confirmed.length ? (confirmed.length % 2 ? confirmed[(confirmed.length - 1) / 2]! : (confirmed[confirmed.length / 2 - 1]! + confirmed[confirmed.length / 2]!) / 2) : undefined;
+      const uc = list.filter((e) => e.uc === true);
+      const estimates = [...new Set(list.map((e) => num(e.es)).filter((v): v is number => v !== undefined))].sort((a, b) => a - b);
+      const dest = str(list[0]!.ton) ? cell(clean(str(list[0]!.ton)!)) : "";
+      out.push(`| ${leg} | ${dest} | ${list.length} | ${uc.length ? `${uc.length} (${uc.map((e) => `#${e.n}`).join(" ")})` : "0"} | ${mid !== undefined ? fmtNum(mid) : "-"} | ${estimates.join(", ") || "-"} | ${list.map((e) => `#${e.n}`).join(" ")} |`);
+    }
+    out.push("", "Unconfirmed: the client could not confirm the landing (flight uc, UnitOnTaxi unreadable); those legs are not used as flight times.", "");
   }
   return out.join("\n");
 }

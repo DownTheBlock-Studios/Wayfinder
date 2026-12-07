@@ -248,6 +248,35 @@ describe("Modules/SelfTest.lua", function()
     assert.are.equal("missing", r["cooldown.frameMethod"].status)
     assert.are.equal("pass", r["comm.registerPrefix"].status)
     assert.are.same(new_store(), store) -- every scratch macro was deleted
+    assert.are.equal("pass", r["logging.noteTemplates"].status)
+    assert.are.equal("missing", r["logging.rewardHook"].status) -- RewardHook.lua is not loaded here
+    assert.are.equal("pass", r["api.hooksecurefunc"].status)
+  end)
+
+  it("reports the reward hook and the target GUID kind for the logging modules", function()
+    local target
+    local api = {
+      UnitGUID = function(unit) return unit == "target" and target or nil end,
+      GetQuestReward = function() end,
+    }
+    wow.install(api)
+    addon = loader.load({ "Modules/Core.lua", "Modules/SelfTest.lua", "Modules/EventWriter.lua",
+      "Modules/RewardHook.lua" }, nil, wow)
+    WF = addon.WF
+    WF:Initialize()
+    WF:Start()
+    local _, r = run()
+    assert.are.equal("info", r["logging.rewardHook"].status) -- nobody has subscribed yet
+    assert.are.equal("skipped", r["logging.targetGuid"].status)
+    assert.are.same({}, wow.hooks()) -- the probe never installs the hook
+    WF.RewardHook.Subscribe("test", function() end)
+    target = "Creature-0-3131-0-4242-90001-00000ABCDE"
+    _, r = run()
+    assert.are.equal("pass", r["logging.rewardHook"].status)
+    assert.are.same({ kind = "c" }, r["logging.targetGuid"].value)
+    target = "Player-3131-0ABCDEF0"
+    _, r = run()
+    assert.are.same({ kind = "not a creature or object" }, r["logging.targetGuid"].value)
   end)
 
   it("marks missing APIs as missing and never errors as a whole", function()

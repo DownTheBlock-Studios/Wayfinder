@@ -44,6 +44,8 @@ Modules/Core.lua
 Modules/SelfTest.lua
 Modules/DataDump.lua
 Modules/EventWriter.lua
+Modules/RewardHook.lua
 Modules/FieldLog.lua
 Modules/Recorder.lua
 Modules/FieldLogSteps.lua
+Modules/NotePanel.lua

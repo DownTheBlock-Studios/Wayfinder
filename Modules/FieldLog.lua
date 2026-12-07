@@ -7,15 +7,30 @@
 --   addon.WF.Log(kind, fields, at)   the one writer; returns the event
 --                                number, or false when the module is off
 --                                (any module may call it unconditionally)
---   /wf log [status|clear|cap <n>]   /wf note <text>
+--   /wf log [status|clear|cap <n>]   /wf note <text>   (/wf note alone opens
+--                                the Quick notes panel when that module is on)
 -- Events produced here: session, probe, error, blocked, quest_accept,
--- quest_turnin, xp, level, note. Modules/FieldLogSteps.lua adds step_show,
--- step_done, step_skip, quest_absent, travel and death through
--- FieldLog.AddPart. The writer already accepts the later kinds (train,
--- talent, equip, opportunity, macro); nothing produces them yet.
+-- quest_turnin, xp, level, note, combat. Modules/FieldLogSteps.lua adds
+-- step_show, step_done, step_skip, quest_absent, travel and death through
+-- FieldLog.AddPart. Modules/NotePanel.lua writes note events too. The writer
+-- already accepts the later kinds (train, talent, equip, opportunity,
+-- macro); nothing produces them yet.
+--   note         tx (text), st, sid (the active guide step, when a guide is
+--                loaded); panel notes add tg (preset tag) and c or o (the
+--                target's creature or object ID)
+--   quest_turnin q, xp, mo, g, and ch, ci, ro when GetQuestReward was seen
+--                (Modules/RewardHook.lua): chosen index, chosen item ID,
+--                item IDs offered
+--   combat       s (seconds in combat), cs (t when it began), ct (true: cut
+--                by a logout or /reload, so s ends there); written at combat
+--                end. Only with the fieldlogCombat option (default on); off,
+--                PLAYER_REGEN_* are not registered.
 -- Rules this file keeps (CLAUDE.md, FIELD_LOG section 2):
 --   * No combat state: no health, auras, cooldowns, threat, target or enemy
---     data, no combat-log or chat parsing, no PLAYER_REGEN_* events.
+--     data, no combat-log or chat parsing. The one exception (G2, approved
+--     2026-12-07) is combat start and end times from PLAYER_REGEN_DISABLED /
+--     PLAYER_REGEN_ENABLED, written as the combat event and used for nothing
+--     else: no behaviour of the addon depends on them.
 --   * Privacy: no chat, no other players' names, no character name or realm
 --     unless the player turns on the fieldlogIncludeName option (session
 --     fields pn, pr; turning the option off removes them from the stored
@@ -27,7 +42,8 @@
 --     frame registered for exactly the events in EVENTS (plus those of any
 --     part), plus the engine's guide-loaded message (plus the parts' ones).
 -- Licence: CC BY-NC-SA 4.0, Wayfinder contributors
--- Date: 2026-11-17; writer moved to Modules/EventWriter.lua and parts added 2026-12-07
+-- Date: 2026-11-17; writer moved to Modules/EventWriter.lua and parts added 2026-12-07;
+-- combat time, reward choice, giver-frame contacts and note context added 2026-12-07
 
 local addonName, addon = ...
 
@@ -52,6 +68,18 @@ local XP_COALESCE_SECONDS = 1
 -- in either order; an XP gain this close to a turn-in counts as quest XP.
 local QUEST_XP_WINDOW = 0.5
 local INCLUDE_NAME_OPTION = "fieldlogIncludeName"
+local COMBAT_OPTION = "fieldlogCombat"
+-- Registered only while the combat option is on.
+local COMBAT_EVENTS = { "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED" }
+-- A pull longer than this is not written (a missed PLAYER_REGEN_ENABLED
+-- must not become a bogus duration); a probe says so instead.
+local MAX_COMBAT_SECONDS = 1800
+-- A GetQuestReward choice is attached to the QUEST_TURNED_IN that follows
+-- within this many seconds.
+local REWARD_KEEP_SECONDS = 120
+-- Quest events seen with a quest-giver frame shown are kept this long for
+-- the step events (FieldLog.ContactAt).
+local CONTACT_KEEP_SECONDS = 60
 local GUIDE_LOADED_MESSAGE = "RXP_GUIDE_LOADED" -- GuideWindow.lua:2158 (queued; payload: guide)
 
 -- PLAYER_LOGOUT only flushes XP still waiting to be coalesced.
@@ -64,7 +92,7 @@ local EVENTS = {
 -- WF.Log(kind, fields) call.
 local KINDS = {
     session = true, probe = true, error = true, blocked = true, quest_accept = true, quest_turnin = true,
-    xp = true, level = true, note = true,
+    xp = true, level = true, note = true, combat = true,
     step_show = true, step_done = true, step_skip = true, quest_absent = true, travel = true, death = true,
     train = true, talent = true, equip = true, opportunity = true, macro = true,
 }
@@ -102,6 +130,10 @@ local blockedEntries = 0
 local MAX_BLOCKED_INDEX = 200
 local guideCallback -- the function registered for GUIDE_LOADED_MESSAGE
 local parts = {} -- producers added with FieldLog.AddPart, in order
+local combat = EventWriter.CombatClock(MAX_COMBAT_SECONDS)
+local combatOn = false -- the combat events are registered
+local rewards = {} -- questId -> RewardHook info, until its QUEST_TURNED_IN
+local contacts = {} -- questId -> { at, m, x, y, wx, wy, wi } of a quest event seen with a giver frame shown
 
 -- ---------------------------------------------------------------------------
 -- Helpers: the shared writer's secret-safe helpers (Modules/EventWriter.lua)
@@ -261,10 +293,13 @@ function FieldLog.ScrubNames(saved)
     end
 end
 
--- Core's "option" notification: turning the name option off scrubs the log.
+-- Core's "option" notification: turning the name option off scrubs the
+-- log; the combat option registers or unregisters the combat events.
 local function onOption(key, value)
     if key == INCLUDE_NAME_OPTION and not value then
         FieldLog.ScrubNames(log or (type(WF.charDb) == "table" and WF.charDb[LOG_KEY]))
+    elseif key == COMBAT_OPTION then
+        FieldLog.SetCombat(value)
     end
 end
 
@@ -332,6 +367,40 @@ local function giverFrameOpen()
     return false
 end
 
+-- Remember that questId was accepted or turned in at a quest-giver frame,
+-- with where the player stood at that moment (the frame was open, so this
+-- is the NPC's or object's spot; the step may close later, elsewhere).
+local function contact(questId, at)
+    at = at or now()
+    for id, seen in pairs(contacts) do
+        if at - seen.at > CONTACT_KEEP_SECONDS then contacts[id] = nil end
+    end
+    local m, x, y = EventWriter.Position()
+    local wx, wy, wi = EventWriter.WorldPosition()
+    contacts[questId] = { at = at, m = m, x = x, y = y, wx = wx, wy = wy, wi = wi }
+end
+
+--- The last accept or turn-in of questId seen with a quest-giver frame shown
+--- (QUEST_ACCEPTED or QUEST_TURNED_IN while QuestFrame or GossipFrame was
+--- shown, or a GetQuestReward call), within the last CONTACT_KEEP_SECONDS:
+--- a copy of { at (GetTime()), m, x, y (UiMapID, map percent), wx, wy, wi
+--- (world yards and instance, when known) } taken at that moment; nil
+--- otherwise or while the module is off.
+function FieldLog.Contact(questId)
+    if not active then return nil end
+    local seen = contacts[questId]
+    if not (seen and now() - seen.at <= CONTACT_KEEP_SECONDS) then return nil end
+    local copy = {}
+    for key, value in pairs(seen) do copy[key] = value end
+    return copy
+end
+
+--- GetTime() of FieldLog.Contact(questId), or nil.
+function FieldLog.ContactAt(questId)
+    local seen = FieldLog.Contact(questId)
+    return seen and seen.at or nil
+end
+
 local function onQuestAccepted(arg1, arg2)
     -- Retail-family clients send (questID); older ones (logIndex, questID).
     -- The engine reads it the same way (RXPGuides.lua:1191: arg1 and arg2 or arg1).
@@ -339,6 +408,7 @@ local function onQuestAccepted(arg1, arg2)
     if not questId then return end
     local fields = { q = questId, g = questInGuide(questId) }
     if giverFrameOpen() then
+        contact(questId)
         local ok, guid = call("UnitGUID", "npc")
         local giverKind, giverId
         if ok then giverKind, giverId = FieldLog.ParseGiver(guid) end
@@ -363,8 +433,51 @@ local function onQuestTurnedIn(questId, xpReward, moneyReward)
     end
     kept[#kept + 1] = t
     turnIns = kept
-    WF.Log("quest_turnin", { q = questId, xp = number(xpReward), mo = number(moneyReward),
-        g = questInGuide(questId) })
+    if giverFrameOpen() then contact(questId, t) end
+    local fields = { q = questId, xp = number(xpReward), mo = number(moneyReward), g = questInGuide(questId) }
+    local reward = rewards[questId]
+    rewards[questId] = nil
+    if reward and t - reward.at <= REWARD_KEEP_SECONDS then
+        fields.ch, fields.ci, fields.ro = reward.ch, reward.ci, reward.ro
+    end
+    WF.Log("quest_turnin", fields)
+end
+
+-- RewardHook: GetQuestReward was called (by the player's click or the
+-- engine's automation) while the reward panel of info.q was shown.
+local function onReward(info)
+    if not active or type(info) ~= "table" or not number(info.q) then return end
+    rewards[info.q] = info
+    contact(info.q, info.at)
+end
+
+-- ---------------------------------------------------------------------------
+-- Combat time (G2: start and end times only)
+
+-- Close the open pull at time at and write it; cut marks a pull ended by a
+-- logout or /reload rather than by PLAYER_REGEN_ENABLED.
+local function closeCombat(at, cut)
+    local start, seconds, tooLong = combat:Stop(at)
+    if not start then return end
+    if tooLong then
+        WF.Log("probe", { id = "fieldlog.combat", st = "info", dt = ("a pull of over %d s was not written (no "
+            .. "combat end seen)"):format(MAX_COMBAT_SECONDS) })
+        return
+    end
+    local origin = stream and stream.origin or sessionStart
+    WF.Log("combat", { s = seconds, cs = EventWriter.Round1(start - origin), ct = cut or nil }, at)
+end
+
+-- Register or unregister the combat events; turning them off forgets an
+-- open pull.
+local function setCombat(on)
+    on = (on and active and frame ~= nil) and true or false
+    if on == combatOn then return end
+    combatOn = on
+    for _, event in ipairs(COMBAT_EVENTS) do
+        if on then frame:RegisterEvent(event) else frame:UnregisterEvent(event) end
+    end
+    combat:Reset()
 end
 
 -- ---------------------------------------------------------------------------
@@ -614,10 +727,16 @@ end
 local function slashNote(rest)
     local text = type(rest) == "string" and rest:match("^%s*(.-)%s*$") or ""
     if text == "" then
-        WF.Print("usage: /wf note <text>")
+        local panel = WF.NotePanel
+        if panel and WF:IsEnabled("notepanel") and type(panel.Open) == "function" then
+            panel.Open()
+        else
+            WF.Print("usage: /wf note <text> (turn on Quick notes in Options for a note panel)")
+        end
         return
     end
-    local n = WF.Log("note", { tx = trimUtf8(text, MAX_NOTE) })
+    local st, sid = EventWriter.ActiveStep(addon.currentGuide)
+    local n = WF.Log("note", { tx = trimUtf8(text, MAX_NOTE), st = st, sid = sid })
     if n then WF.Print(("note saved as event #%d. /reload to write it to disk."):format(n)) end
 end
 
@@ -715,7 +834,12 @@ local function onEvent(_, event, ...)
         onLevelUp(...)
     elseif event == "ADDON_ACTION_BLOCKED" or event == "ADDON_ACTION_FORBIDDEN" then
         onBlocked(event, ...)
+    elseif event == "PLAYER_REGEN_DISABLED" then
+        if combatOn then combat:Start(now()) end
+    elseif event == "PLAYER_REGEN_ENABLED" then
+        if combatOn then closeCombat(now()) end
     elseif event == "PLAYER_LOGOUT" then
+        if combatOn then closeCombat(now(), true) end
         releaseAll()
     end
     for _, part in ipairs(parts) do
@@ -735,14 +859,23 @@ function FieldLog.GetStream()
     return stream
 end
 
+--- Register (on) or unregister the combat events now. Called when the
+--- combat option changes; does nothing while the module is off.
+function FieldLog.SetCombat(on)
+    setCombat(on)
+end
+
 FieldLog.EVENTS = EVENTS
+FieldLog.COMBAT_EVENTS = COMBAT_EVENTS
 FieldLog.KINDS = KINDS
+FieldLog.MAX_COMBAT_SECONDS = MAX_COMBAT_SECONDS
 
 WF:RegisterModule(MODULE_ID, {
     title = "Field log",
-    desc = "Keeps a log of this character's play (quests, XP, levels, guide steps, travel, deaths, errors, your "
-        .. "/wf note lines) in the saved variables so the developers can find wrong guide data and slow routes. "
-        .. "Nothing leaves your computer; no chat and no other players' names are recorded. /wf log shows its size.",
+    desc = "Keeps a log of this character's play (quests, reward choices, XP, levels, guide steps, travel, deaths, "
+        .. "time in combat, errors, your notes) in the saved variables so the developers can find wrong guide data "
+        .. "and slow routes. Nothing leaves your computer; no chat and no other players' names are recorded. "
+        .. "/wf log shows its size.",
     default = false,
     devDefault = true,
     options = {
@@ -753,6 +886,13 @@ WF:RegisterModule(MODULE_ID, {
                 .. "character's name and realm.",
             default = false,
         },
+        {
+            key = COMBAT_OPTION,
+            title = "Record time in combat",
+            desc = "Records when each fight starts and ends (nothing else about it), to measure time per pull. "
+                .. "Off: the combat events are not registered.",
+            default = true,
+        },
     },
     OnEnable = function()
         stream = openLog()
@@ -760,8 +900,9 @@ WF:RegisterModule(MODULE_ID, {
         log = stream.saved
         generation = generation + 1
         active = true
-        pending, xp, turnIns, held = {}, {}, {}, {}
+        pending, xp, turnIns, held, rewards, contacts = {}, {}, {}, {}, {}, {}
         guideSet, guideSetFor = nil, nil
+        combat:Reset()
         -- The name option may have been turned off while this module was off.
         if not WF:GetOption(INCLUDE_NAME_OPTION) then FieldLog.ScrubNames(log) end
         local newSession = not sessionStarted
@@ -782,6 +923,9 @@ WF:RegisterModule(MODULE_ID, {
         for _, part in ipairs(parts) do
             for _, event in ipairs(part.events or {}) do frame:RegisterEvent(event) end
         end
+        combatOn = false
+        setCombat(WF:GetOption(COMBAT_OPTION))
+        if WF.RewardHook then WF.RewardHook.Subscribe(MODULE_ID, onReward) end
         if type(addon.RegisterMessage) == "function" then
             -- The engine's wrapper calls fn(message, ...) and needs a function
             -- (RXPGuides.lua:65-77); removing it later names this callback.
@@ -799,6 +943,10 @@ WF:RegisterModule(MODULE_ID, {
         WF:Off("error", logError)
         WF:Off("selftest", onSelfTest)
         WF:Off("option", onOption)
+        if WF.RewardHook then WF.RewardHook.Unsubscribe(MODULE_ID) end
+        combatOn = false
+        combat:Reset()
+        rewards, contacts = {}, {}
         if frame then
             frame:UnregisterAllEvents()
             frame:SetScript("OnEvent", nil)

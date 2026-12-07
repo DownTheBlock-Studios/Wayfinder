@@ -134,7 +134,7 @@ test("report: multi-session errors, missing quests, quest XP, pace and notes", (
   assert.match(md, /\| 6 \| 1h 00m \| 600 \| 900 \| 1499 \|/);
   assert.match(md, /\| 6 \| 1 \| t=1800s \| 2h 00m \| #7 \|/);
   // Notes keep the player's words; pipes are escaped.
-  assert.match(md, /\| #10 \| s1 t=3602s \| 6 \| 9001 41\.2, 56\.8 \| the \\\| arrow points wrong \|/);
+  assert.match(md, /\| #10 \| s1 t=3602s \| 6 \| 9001 41\.2, 56\.8 \|  \|  \|  \| the \\\| arrow points wrong \|/);
   assert.deepEqual(report.findings, ["blocked:blocked:UseAction()", "error:fieldlog:Modules/FieldLog.lua:10: boom",
     "notInGuide:99002", "probe:fieldlog.xp:info"]);
 });
@@ -228,7 +228,7 @@ const E = K.split("|").join("\\|");
 const STEPS: LogEvent[] = [
   session(1, 1, "2026-11-20 20:00:00", 5),
   { n: 2, k: "step_show", t: 0, lv: 5, st: `${K}#1`, sid: 5001, lb: "start", kd: "accept", q: 99001, gm: 9001, gx: 40, gy: 50, gn: 1 },
-  { n: 3, k: "step_done", t: 100, lv: 5, st: `${K}#1`, s: 100, d: 40, how: "auto", m: 9001, x: 42, y: 51 },
+  { n: 3, k: "step_done", t: 100, lv: 5, st: `${K}#1`, s: 100, d: 40, how: "auto", m: 9001, x: 42, y: 51, wx: 130, wy: 220 },
   { n: 4, k: "xp", t: 101, lv: 5, a: 300, src: "quest" },
   { n: 5, k: "step_show", t: 101, lv: 5, st: `${K}#2`, kd: "complete", gm: 9001, gx: 10, gy: 10, gn: 2 },
   { n: 6, k: "xp", t: 150, lv: 5, a: 60, src: "other" },
@@ -239,8 +239,8 @@ const STEPS: LogEvent[] = [
   { n: 11, k: "travel", t: 400, lv: 5, kd: "flight", fr: 11, to: 22, s: 95, es: 90 },
   { n: 12, k: "travel", t: 500, lv: 5, kd: "hearth", to: "Test Inn", st: `${K}#4` },
   session(13, 2, "2026-11-21 20:00:00", 6),
-  { n: 14, k: "step_show", t: 5, lv: 6, st: `${K}#1`, lb: "start", gm: 9001, gx: 40, gy: 50, gn: 1 },
-  { n: 15, k: "step_done", t: 90, lv: 6, st: `${K}#1`, s: 85, d: 38, how: "manual", m: 9001, x: 43, y: 52 },
+  { n: 14, k: "step_show", t: 5, lv: 6, st: `${K}#1`, lb: "start", kd: "accept", gm: 9001, gx: 40, gy: 50, gn: 1 },
+  { n: 15, k: "step_done", t: 90, lv: 6, st: `${K}#1`, s: 85, d: 38, how: "manual", m: 9001, x: 43, y: 52, wx: 131, wy: 222 },
   { n: 16, k: "step_done", t: 200, lv: 6, st: `${K}#7`, s: 30, d: 200, how: "auto", m: 9001, x: 1, y: 1 },
   { n: 17, k: "travel", t: 300, lv: 6, kd: "flight", fr: 11, to: 22, s: 105, es: 90 },
 ];
@@ -248,28 +248,113 @@ const STEPS: LogEvent[] = [
 test("steps: coordinate drift with a median proposal, and the patch cites its events", () => {
   const report = buildReport({ installId: ID, logs: charLog(ring(STEPS)) });
   const md = report.markdown;
-  assert.ok(md.includes(`| ${E}#1 | start | 9001 40, 50 | 2 | 2 | 39 | 9001 42.5, 51.5 | #3 #15 |`), "drift row");
-  assert.ok(md.includes(`| ${E}#7 |  | ? | 1 | 1 | 200 | - (no step_show with a goto target) | #16 |`), "no target");
+  assert.ok(md.includes(`| ${E}#1 | start | accept | 9001 40, 50 | 2 | 2 | 0 | 39 | 9001 42.5, 51.5 | #3 #15 |`), "drift row");
+  assert.ok(md.includes(`| ${E}#7 |  | ? | ? | 1 | 1 | 0 | 200 | - (no step_show with a goto target) | #16 |`), "no target");
   assert.ok(report.patch.includes(`## ${K}#1 (label start)`));
   assert.ok(report.patch.includes("- Current target: `.goto 9001,40,50` (step_show #14)."));
-  assert.ok(report.patch.includes("- Proposed: `.goto 9001,42.5,51.5`, the median of 2 completion position(s)."));
+  assert.ok(report.patch.includes("- Proposed: `.goto 9001,42.5,51.5`, the median of 2 completion position(s) agreeing within 15 yd."));
   assert.ok(report.patch.includes("- Evidence: step_done #3 (40 yd at 42, 51), #15 (38 yd at 43, 52)."));
   assert.ok(!report.patch.includes(`${K}#7`), "no edit without a target");
   assert.ok(!report.patch.includes("None at this stage"));
 });
 
-test("steps: drift needs two samples as the majority, or a clear margin", () => {
-  const show: LogEvent = { n: 2, k: "step_show", t: 0, st: `${K}#1`, gm: 9001, gx: 40, gy: 50, gn: 1 };
-  const done = (n: number, d: number): LogEvent => ({ n, k: "step_done", t: n, st: `${K}#1`, s: 10, d, m: 9001, x: 45, y: 55 });
-  const patchOf = (events: LogEvent[]) => buildReport({ installId: ID, logs: charLog(ring([session(1, 1, "2026-11-20 20:00:00", 5), ...events])) }).patch;
-  assert.ok(patchOf([show, done(3, 40)]).includes("None at this stage"), "one sample under the margin");
-  assert.ok(patchOf([show, done(3, 80)]).includes("`.goto 9001,45,55`"), "one sample with a clear margin");
-  assert.ok(patchOf([show, done(3, 40), done(4, 40), done(5, 5), done(6, 5)]).includes("None at this stage"), "not the majority");
-  assert.ok(patchOf([show, done(3, 40), done(4, 40), done(5, 5)]).includes("`.goto 9001,45,55`"), "the majority");
-  const twoTargets = { ...show, gn: 2 };
-  assert.ok(patchOf([twoTargets, done(3, 80)]).includes("None at this stage"), "ambiguous target");
-  const otherMap = (n: number): LogEvent => ({ ...done(n, 80), m: 9002 });
-  assert.ok(patchOf([show, otherMap(3)]).includes("None at this stage"), "completed on another map");
+test("steps: the coordinate-fix rule (frame-open accept/turn-in, single samples, agreeing samples)", () => {
+  const show = (kd?: string, extra: Obj = {}): LogEvent => ({ n: 2, k: "step_show", t: 0, st: `${K}#1`, gm: 9001, gx: 40, gy: 50, gn: 1, ...(kd ? { kd } : {}), ...extra });
+  const done = (n: number, d: number, extra: Obj = {}): LogEvent => ({ n, k: "step_done", t: n, st: `${K}#1`, s: 10, d, m: 9001, x: 45, y: 55, ...extra });
+  const reportOf = (events: LogEvent[]) => buildReport({ installId: ID, logs: charLog(ring([session(1, 1, "2026-11-20 20:00:00", 5), ...events])) });
+  const proposes = (events: LogEvent[]) => reportOf(events).patch.includes("`.goto 9001,45,55`");
+  const reason = (events: LogEvent[], text: string) => reportOf(events).markdown.includes(`- (${text})`);
+  // Accept or turn-in with the quest-giver frame open: one sample of 20+ yd is enough.
+  assert.ok(proposes([show("accept"), done(3, 22, { fo: true })]), "frame-open accept, 22 yd");
+  assert.ok(proposes([show("turnin"), done(3, 20, { fo: true })]), "frame-open turn-in, 20 yd");
+  assert.ok(reportOf([show("accept"), done(3, 22, { fo: true })]).patch.includes("recorded with the quest-giver frame open"));
+  assert.ok(!proposes([show("accept"), done(3, 19, { fo: true })]), "under 20 yd");
+  assert.ok(!proposes([show("complete"), done(3, 22, { fo: true })]), "fo counts for accept and turn-in steps only");
+  // Several frame-open samples must agree.
+  assert.ok(proposes([show("accept"), done(3, 30, { fo: true, wx: 100, wy: 100 }), done(4, 31, { fo: true, wx: 105, wy: 100 })]));
+  assert.ok(reason([show("accept"), done(3, 30, { fo: true, wx: 100, wy: 100 }), done(4, 31, { fo: true, wx: 140, wy: 100 })],
+    "frame-open samples disagree (over 15 yd apart)"));
+  // Any other step (or an accept without the frame open): a single sample never proposes.
+  assert.ok(!proposes([show("accept"), done(3, 80)]), "accept without fo");
+  assert.ok(reason([show("accept"), done(3, 80)], "single sample, review"));
+  assert.ok(reason([show("complete"), done(3, 40)], "single sample"));
+  assert.ok(reason([show(), done(3, 90)], "single sample, review; step kind unknown (no kd on step_show)"));
+  // Two or more drifted samples, the majority, agreeing within 15 yd of each other.
+  assert.ok(proposes([show("complete"), done(3, 40, { wx: 100, wy: 100 }), done(4, 42, { wx: 110, wy: 105 })]), "two agree");
+  assert.ok(reason([show("complete"), done(3, 40, { wx: 100, wy: 100 }), done(4, 42, { wx: 130, wy: 100 })],
+    "no 2 samples within 15 yd of each other"));
+  assert.ok(reason([show("complete"), done(3, 40), done(4, 40)], "no world positions (step_done wx, wy) to check that the samples agree"));
+  assert.ok(reason([show("complete"), done(3, 40, { wx: 1, wy: 1 }), done(4, 40, { wx: 1, wy: 1 }), done(5, 5), done(6, 5)],
+    "drifted completions are not the majority (2 drifted, 2 on target; majority rule)"));
+  // Frame-open samples under 20 yd count against the drifted frame-open ones.
+  const near = (n: number): LogEvent => done(n, 3, { fo: true, wx: 100, wy: 100 });
+  assert.ok(proposes([show("accept"), done(3, 30, { fo: true })]), "1 drifted vs 0 near");
+  const oneVsFive = [show("accept"), done(3, 30, { fo: true }), near(4), near(5), near(6), near(7), near(8)];
+  assert.ok(!proposes(oneVsFive), "1 drifted vs 5 near");
+  assert.ok(reason(oneVsFive, "frame-open samples conflict, review (1 at 20+ yd, 5 under; majority rule)"));
+  assert.ok(reason([show("turnin"), done(3, 30, { fo: true }), near(4)], "frame-open samples conflict, review (1 at 20+ yd, 1 under; majority rule)"), "a tie is a conflict");
+  assert.ok(proposes([show("turnin"), done(3, 30, { fo: true, wx: 200, wy: 200 }), done(4, 32, { fo: true, wx: 205, wy: 200 }), near(5)]),
+    "2 drifted (agreeing) vs 1 near");
+  assert.ok(reason([show("turnin"), done(3, 30, { fo: true, wx: 200, wy: 200 }), done(4, 32, { fo: true, wx: 260, wy: 200 }), near(5)],
+    "frame-open samples disagree (over 15 yd apart)"), "2 drifted vs 1 near, but the 2 disagree");
+  // The agreeing pair is used; the far third sample is left out of the median.
+  const three = reportOf([show("complete"), done(3, 40, { wx: 100, wy: 100 }), done(4, 41, { wx: 104, wy: 100 }),
+    done(5, 90, { wx: 300, wy: 100, x: 70, y: 70 })]);
+  assert.ok(three.patch.includes("`.goto 9001,45,55`, the median of 2 completion position(s) agreeing within 15 yd"));
+  assert.ok(three.patch.includes("step_done #3 (40 yd at 45, 55), #4 (41 yd at 45, 55)."));
+  // Target checks still apply.
+  assert.ok(reason([show("accept", { gn: 2 }), done(3, 80, { fo: true })], "2 goto targets: ambiguous"));
+  assert.ok(reason([show("accept"), done(3, 80, { fo: true, m: 9002 })], "completed on another map than the target's"));
+});
+
+test("combat: time and pulls per session, level and step, with the share of time", () => {
+  const events: LogEvent[] = [
+    session(1, 1, "2026-11-20 20:00:00", 5),
+    { n: 2, k: "step_show", t: 0, lv: 5, st: `${K}#1`, lb: "camp" },
+    { n: 3, k: "combat", t: 30, lv: 5, s: 20, cs: 10 },
+    { n: 4, k: "combat", t: 70, lv: 5, s: 10, cs: 60 },
+    { n: 5, k: "step_done", t: 100, lv: 5, st: `${K}#1`, s: 100 },
+    { n: 6, k: "level", t: 100, lv: 6, nl: 6 },
+    { n: 7, k: "combat", t: 150, lv: 6, s: 15, cs: 135, ct: true },
+    { n: 8, k: "note", t: 200, lv: 6, tx: "end" },
+  ];
+  const md = buildReport({ installId: ID, logs: charLog(ring(events)) }).markdown;
+  const part = md.slice(md.indexOf("### Time in combat"), md.indexOf("### Ten slowest steps"));
+  assert.ok(part.includes("| 1 | 2026-11-20 20:00:00 | 3 | 45 s | 0h 03m | 22.5% |"), "session");
+  assert.ok(part.includes("| 5 | 2 | 30 s | 0h 01m | 30% |"), "level 5: 100 s at the level");
+  assert.ok(part.includes("| 6 | 1 | 15 s | 0h 01m | 15% |"), "level 6: 100 s at the level");
+  assert.ok(part.includes(`| ${E}#1 | camp | 2 | 30 s | 100 s | 30% | #3 #4 |`), "step");
+  assert.ok(part.includes("| (no step open) |  | 1 | 15 s | - | - | #7 |"), "no step");
+  assert.ok(part.includes("1 fight(s) were cut by a logout or /reload (ct)"));
+  assert.ok(buildReport({ installId: ID, logs: charLog(ring([])) }).markdown.includes("No combat events"));
+});
+
+test("choices: quest reward picks, grouped by quest, offer and choice", () => {
+  const events: LogEvent[] = [
+    session(1, 1, "2026-11-20 20:00:00", 5),
+    { n: 2, k: "quest_turnin", t: 10, lv: 5, q: 99001, xp: 100, ch: 2, ci: 80002, ro: [80001, 80002, 80003] },
+    { n: 3, k: "quest_turnin", t: 20, lv: 6, q: 99001, xp: 100, ch: 2, ci: 80002, ro: { "1": 80001, "2": 80002, "3": 80003 } },
+    { n: 4, k: "quest_turnin", t: 30, lv: 6, q: 99002, xp: 100, ch: 1, ci: 80004, ro: [80004] },
+    { n: 5, k: "quest_turnin", t: 40, lv: 6, q: 99003, xp: 100 },
+  ];
+  const md = buildReport({ installId: ID, logs: charLog(ring(events)) }).markdown;
+  const part = md.slice(md.indexOf("### Quest reward choices"), md.indexOf("### Optional tasks"));
+  assert.ok(part.includes("| 99001 | 80001, 80002, 80003 | 2 of 3 | 80002 | 2 | 5, 6 | #2 #3 |"));
+  assert.ok(!part.includes("| 99002 |"), "one offered item is not a choice");
+  assert.ok(!part.includes("| 99003 |"));
+  assert.ok(md.includes(NO_DATA), "the other choices still have no data");
+});
+
+test("travel: unconfirmed flight legs are flagged and kept out of the timing", () => {
+  const events: LogEvent[] = [
+    session(1, 1, "2026-11-20 20:00:00", 5),
+    { n: 2, k: "travel", t: 100, lv: 5, kd: "flight", fr: 11, to: 22, s: 90, es: 90 },
+    { n: 3, k: "travel", t: 300, lv: 5, kd: "flight", fr: 11, to: 22, s: 400, es: 90, uc: true },
+    { n: 4, k: "travel", t: 500, lv: 5, kd: "flight", fr: 22, to: 33, s: 60, uc: true },
+  ];
+  const md = buildReport({ installId: ID, logs: charLog(ring(events)) }).markdown;
+  assert.ok(md.includes("| 11 -> 22 | 2 | 1 (#3) | 90 | 90 | 90 | 90 | #2 #3 |"));
+  assert.ok(md.includes("| 22 -> 33 | 1 | 1 (#4) | - | - | - | - | #4 |"));
 });
 
 test("steps: quests never offered, manual ticks and skips", () => {
@@ -287,7 +372,7 @@ test("steps: slowest steps, travel by leg, deaths by step and the step of each e
   assert.ok(slow.indexOf(`| ${E}#2 |  | 1 | 199 s | 60 | 18.1 | #5 #9 |`) >= 0, "step 2");
   assert.ok(slow.indexOf(`| ${E}#1 | start | 2 | 185 s | 300 | 97.3 | #2 #3 #14 #15 |`) > slow.indexOf(`${E}#2`), "step 1 after");
   assert.ok(!slow.includes(`${E}#7`));
-  assert.ok(md.includes("| 11 -> 22 | 2 | 95 | 100 | 105 | 90 | #11 #17 |"));
+  assert.ok(md.includes("| 11 -> 22 | 2 | 0 | 95 | 100 | 105 | 90 | #11 #17 |"));
   assert.ok(md.includes("| Test Inn | 1 | #12 |"));
   assert.ok(md.includes(`| ${E}#2 |  | 1 | 5 | #7 |`), "death row");
   assert.ok(md.includes(`| fieldlog | boom | 1 | s1 t=170s | s1 t=170s | #8 | ${E}#2 |`), "error step");

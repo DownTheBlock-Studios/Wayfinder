@@ -25,9 +25,17 @@
 --               the same time.
 --   step_done   st, sid, s (seconds on step), d (yards from the first goto
 --               target, only when both world positions are known in the same
---               instance), how ("auto", or "manual" when an element was
---               ticked by hand: skip set, completed not), rl (the seconds
---               span a /reload: logged-out time is not counted)
+--               instance) with wx, wy (the player's world position in yards,
+--               0.1, the same space as the target; added 2026-12-07 so the
+--               analyzer can tell whether drifted completions agree), how
+--               ("auto", or "manual" when an element was ticked by hand: skip
+--               set, completed not), rl (the seconds span a /reload: logged-
+--               out time is not counted), fo (true: an accept or turn-in
+--               step whose quest event was seen with a quest-giver frame
+--               shown within CONTACT_SECONDS, FieldLog.Contact; the
+--               player stood at the NPC or object). With fo, m, x, y, d, wx
+--               and wy are the position taken at that quest event, not at
+--               the step's close (the player may have moved since).
 --               <- RXP_STEP_COMPLETE (GuideWindow.lua:739, queued) or
 --               RXP_STEP_DEACTIVATED (GuideWindow.lua:930) with every
 --               element completed, skipped or text only (the engine's own
@@ -63,8 +71,8 @@
 -- when the module is turned off) so a /reload continues their clock without
 -- a second step_show.
 -- Rules: no combat state (health, auras, cooldowns, threat, target or enemy
--- data, combat log, PLAYER_REGEN_*); no time-in-combat; secret values are
--- checked before use.
+-- data, combat log, PLAYER_REGEN_*; time in combat is Modules/FieldLog.lua's
+-- combat event, not this file's); secret values are checked before use.
 -- Licence: CC BY-NC-SA 4.0, Wayfinder contributors
 -- Date: 2026-12-07
 
@@ -105,6 +113,11 @@ local KIND_ORDER = { "accept", "turnin", "complete", "fp", "fly", "hs", "hsbatch
 -- Tags whose element carries a fixed target (functions.lua:1879-1931).
 local GOTO_TAGS = { ["goto"] = true, groundgoto = true, flygoto = true }
 local HEARTH_TAGS = { hs = true, hsbatching = true }
+-- Step kinds completed at an NPC or object; their step_done says (fo)
+-- whether the step's quest event was seen with a quest-giver frame shown
+-- within CONTACT_SECONDS before the step closed.
+local CONTACT_KINDS = { accept = true, turnin = true }
+local CONTACT_SECONDS = 10
 
 local isSecret = EventWriter.IsSecret
 local call = EventWriter.Call
@@ -191,14 +204,37 @@ local function howOf(step)
     return "auto"
 end
 
--- Time, level, position and distance from the target, now.
+-- The latest contact (FieldLog.Contact) for one of the step's quests within
+-- CONTACT_SECONDS: an accept or turn-in seen with a quest-giver frame shown,
+-- with the position the player had at that moment (at the NPC or object).
+local function frameContact(rec, at)
+    local best
+    for _, questId in ipairs(rec.contactQuests or {}) do
+        local seen = type(FieldLog.Contact) == "function" and FieldLog.Contact(questId)
+        if seen and at - seen.at <= CONTACT_SECONDS and (not best or seen.at > best.at) then best = seen end
+    end
+    return best
+end
+
+-- Time, level, how, and the position and distance from the target. With a
+-- frame contact (fo) the position is the one taken at the contact, not now:
+-- the player may have moved (mounted) before the step closed.
 local function snapshot(rec)
-    local m, x, y = EventWriter.Position()
-    local snap = { at = now(), m = m, x = x, y = y, lv = EventWriter.Level(), how = howOf(rec.step) }
+    local at = now()
+    local seen = frameContact(rec, at)
+    local m, x, y, px, py, instance
+    if seen then
+        m, x, y, px, py, instance = seen.m, seen.x, seen.y, seen.wx, seen.wy, seen.wi
+    else
+        m, x, y = EventWriter.Position()
+    end
+    local snap = { at = at, m = m, x = x, y = y, lv = EventWriter.Level(), how = howOf(rec.step),
+        fo = seen and true or nil }
     if rec.wx then
-        local px, py, instance = EventWriter.WorldPosition()
+        if not seen then px, py, instance = EventWriter.WorldPosition() end
         if px and instance == rec.instance then
             snap.d = math.floor(math.sqrt((px - rec.wx) ^ 2 + (py - rec.wy) ^ 2) + 0.5)
+            snap.wx, snap.wy = round1(px), round1(py)
         end
     end
     return snap
@@ -223,7 +259,7 @@ local function finish(rec, outcome, snap)
     local fields = { st = rec.st, sid = rec.sid, s = seconds, rl = rec.rl, m = snap.m, x = snap.x, y = snap.y,
         lv = snap.lv }
     if outcome == "done" then
-        fields.d, fields.how = snap.d, snap.how
+        fields.d, fields.how, fields.fo, fields.wx, fields.wy = snap.d, snap.how, snap.fo, snap.wx, snap.wy
         WF.Log("step_done", fields, snap.at)
     else
         if addon.currentGuide ~= rec.guide then fields.rs = "guide" end
@@ -244,6 +280,15 @@ local function openRecord(step, guide)
     local kind, quest, accepts, target, gotos = describe(step)
     local rec = { step = step, guide = guide, st = st, sid = sid, si = index, since = now(), acc = 0,
         accepts = accepts }
+    if CONTACT_KINDS[kind] then
+        -- The quests whose accept (or turn-in) completes this step.
+        rec.contactQuests = {}
+        for _, element in ipairs(elementsOf(step)) do
+            if type(element) == "table" and element.tag == kind and number(element.questId) then
+                rec.contactQuests[#rec.contactQuests + 1] = element.questId
+            end
+        end
+    end
     if target then
         rec.wx, rec.wy, rec.instance = number(target.wx), number(target.wy), number(target.instance)
     end

@@ -6,7 +6,8 @@
 local wow = require("wow-api")
 local loader = require("support.addon_loader")
 
-local FILES = { "Modules/Core.lua", "Modules/EventWriter.lua", "Modules/FieldLog.lua", "Modules/Recorder.lua" }
+local FILES = { "Modules/Core.lua", "Modules/EventWriter.lua", "Modules/RewardHook.lua", "Modules/FieldLog.lua",
+  "Modules/Recorder.lua" }
 local SECRET = setmetatable({}, { __tostring = function() return "<secret>" end })
 -- Fixture GUIDs: the server (3rd) and spawn (5th, 7th) segments must never be kept.
 local NPC_GUID = "Creature-0-3131-0-4242-90001-00000ABCDE"
@@ -70,6 +71,7 @@ describe("Modules/Recorder.lua", function()
         local id = (kind == "choice" and s.choices or s.rewards)[i]
         return id and ("|cffffffff|Hitem:%d::::::::5:::::::|h[Fixture]|h|r"):format(id) or nil
       end,
+      GetQuestReward = function() end,
       time = function() return 1800000000 end,
       C_Map = { GetBestMapForUnit = function() return s.map end },
       C_QuestLog = {
@@ -212,7 +214,11 @@ describe("Modules/Recorder.lua", function()
         end
       end
       assert.are.equal(1, recorder_frames())
+      -- PLAYER_REGEN_* are the combat-time option's (G2) and nothing else.
+      local combatEvents = {}
+      for _, event in ipairs(Recorder.COMBAT_EVENTS) do combatEvents[event] = true end
       for event in pairs(wow.frames()[1]._events) do
+        if combatEvents[event] then event = "" end
         assert.is_nil(event:find("REGEN", 1, true), event)
         assert.is_nil(event:find("COMBAT", 1, true), event)
         assert.is_nil(event:find("AURA", 1, true), event)
@@ -419,7 +425,7 @@ describe("Modules/Recorder.lua", function()
       assert.are.equal(80002, turnin.ci)
     end)
 
-    it("quest_turnin: no choice when the player picked by hand", function()
+    it("quest_turnin: no choice when GetQuestReward was not seen", function()
       slash("record on")
       s.rewardQuest, s.choices = 70001, { 80001, 80002 }
       wow.fire_event("QUEST_COMPLETE")
@@ -428,6 +434,108 @@ describe("Modules/Recorder.lua", function()
       assert.is_nil(turnin.ch)
       assert.is_nil(turnin.c)
       assert.are.same({ 80001, 80002 }, turnin.ro)
+    end)
+
+    it("quest_turnin: a choice picked by hand comes from the GetQuestReward post-hook", function()
+      slash("record on")
+      s.rewardQuest, s.choices = 70001, { 80001, 80002, 80003 }
+      wow.fire_event("QUEST_COMPLETE")
+      _G.GetQuestReward(3)
+      wow.fire_event("QUEST_TURNED_IN", 70001, 450, 0)
+      local turnin = events("quest_turnin")[1]
+      assert.are.same({ 3, 80003 }, { turnin.ch, turnin.ci })
+    end)
+
+    it("quest_turnin: the hook's record wins over the engine's message for the same quest", function()
+      slash("record on")
+      s.rewardQuest, s.choices = 70001, { 80001, 80002 }
+      wow.fire_event("QUEST_COMPLETE")
+      _G.GetQuestReward(2)
+      send("RXP_QUEST_TURNIN", 70001, 2, 1)
+      wow.fire_event("QUEST_TURNED_IN", 70001, 450, 0)
+      assert.are.same({ 2, 80002 }, { events("quest_turnin")[1].ch, events("quest_turnin")[1].ci })
+    end)
+
+    it("quest_turnin: no choice from the hook when the quest offered one item or none", function()
+      slash("record on")
+      s.rewardQuest, s.choices = 70001, { 80001 }
+      _G.GetQuestReward(1)
+      wow.fire_event("QUEST_TURNED_IN", 70001, 450, 0)
+      assert.is_nil(events("quest_turnin")[1].ch)
+    end)
+
+    it("the reward hook does nothing while not recording", function()
+      slash("record on")
+      slash("record off")
+      local reads = 0
+      rawset(_G, "GetQuestID", function() reads = reads + 1 return 70001 end)
+      _G.GetQuestReward(1)
+      assert.are.equal(0, reads)
+      assert.are.same({ "GetQuestReward" }, wow.hooks())
+    end)
+
+    it("combat: one event at the end with seconds and start, only while recording", function()
+      wow.set_combat(true)
+      wow.set_combat(false)
+      slash("record on")
+      wow.advance(10)
+      wow.set_combat(true)
+      wow.advance(7.25)
+      wow.set_combat(false)
+      local list = events("combat")
+      assert.are.equal(1, #list)
+      assert.are.same({ 7.3, 10, 17.3 }, { list[1].s, list[1].cs, list[1].t })
+      assert.is_nil(list[1].ct)
+      assert.is_number(list[1].xt)
+      slash("record off")
+      wow.set_combat(true)
+      wow.set_combat(false)
+      assert.are.equal(1, #events("combat"))
+    end)
+
+    it("combat: a pull open at logout is written cut (ct) before rec_stop; other stops drop it", function()
+      slash("record on")
+      wow.set_combat(true)
+      wow.advance(4)
+      wow.fire_event("PLAYER_LOGOUT")
+      local all = events()
+      assert.are.same({ "combat", "rec_stop" }, { all[#all - 1].k, all[#all].k })
+      assert.are.same({ 4, true }, { all[#all - 1].s, all[#all - 1].ct })
+      wow.set_combat(false)
+      slash("record clear")
+      slash("record on")
+      wow.set_combat(true)
+      slash("record off")
+      assert.are.equal(0, #events("combat"))
+    end)
+
+    it("combat: the option off registers no combat events; switching it applies while recording", function()
+      local function regen()
+        return wow.registered_count("PLAYER_REGEN_DISABLED") + wow.registered_count("PLAYER_REGEN_ENABLED")
+      end
+      WF:SetOption("recorderCombat", false)
+      slash("record on")
+      assert.are.equal(0, regen())
+      wow.set_combat(true)
+      wow.set_combat(false)
+      assert.are.equal(0, #events("combat"))
+      WF:SetOption("recorderCombat", true)
+      assert.are.equal(2, regen())
+      WF:SetOption("recorderCombat", false)
+      assert.are.equal(0, regen())
+      slash("record off")
+      WF:SetOption("recorderCombat", true) -- not recording: still nothing registered
+      assert.are.equal(0, regen())
+    end)
+
+    it("Mark: writes a mark with the note's fields while recording, false otherwise", function()
+      assert.is_false(Recorder.Mark({ tx = "x" }))
+      slash("record on")
+      local n = Recorder.Mark({ tx = ("y"):rep(400), tg = "bug", st = "K#2", sid = 5002, c = 90001 })
+      local mark = events("mark")[1]
+      assert.are.equal(n, mark.n)
+      assert.are.same({ 300, "bug", "K#2", 5002, 90001 }, { #mark.tx, mark.tg, mark.st, mark.sid, mark.c })
+      assert.are.equal(-100, mark.wx)
     end)
 
     it("level, zone (deduplicated), death, bind, mark", function()

@@ -59,14 +59,67 @@ function Frame:GetName() return self._name end
 function Frame:GetParent() return self._parent end
 function Frame:GetObjectType() return self._type end
 
-local function CreateFrame(frameType, name, parent)
+-- Layout, mouse and text methods (state only; nothing is drawn).
+function Frame:SetSize(width, height) self._width, self._height = width, height end
+function Frame:SetPoint(...) self._points[#self._points + 1] = { ... } end
+function Frame:ClearAllPoints() self._points = {} end
+function Frame:GetPoint(index)
+  local point = self._points[index or 1]
+  if point then return unpack(point) end
+end
+function Frame.SetAllPoints() end
+function Frame:SetFrameStrata(strata) self._strata = strata end
+function Frame:SetMovable(movable) self._movable = movable end
+function Frame:SetClampedToScreen(clamped) self._clamped = clamped end
+function Frame:EnableMouse(enable) self._mouse = enable end
+function Frame:RegisterForDrag(...) self._drag = { ... } end
+function Frame:RegisterForClicks(...) self._clicks = { ... } end
+function Frame:StartMoving() self._moving = true end
+function Frame:StopMovingOrSizing() self._moving = false end
+function Frame:SetText(text) self._text = text end
+function Frame:GetText() return self._text end
+function Frame:SetFontString(fontString) self._fontString = fontString end
+function Frame:SetFontObject(font) self._font = font end
+function Frame:SetAutoFocus(auto) self._autoFocus = auto end
+function Frame:SetMaxLetters(count) self._maxLetters = count end
+function Frame:SetFocus() self._focus = true end
+function Frame:ClearFocus() self._focus = false end
+function Frame:HasFocus() return self._focus == true end
+--- Specs set frame._mouseOver to put the pointer over a frame.
+function Frame:IsMouseOver() return self._mouseOver == true end
+
+-- Textures and font strings: regions, not frames (not in M.frames()).
+local Region = {}
+Region.__index = Region
+function Region.SetAllPoints() end
+function Region.SetPoint() end
+function Region:SetColorTexture(...) self._color = { ... } end
+function Region:SetTexture(texture) self._texture = texture end
+function Region:SetText(text) self._text = text end
+function Region:GetText() return self._text end
+function Region:Show() self._shown = true end
+function Region:Hide() self._shown = false end
+
+function Frame.CreateTexture() return setmetatable({ _shown = true }, Region) end
+function Frame.CreateFontString() return setmetatable({ _shown = true }, Region) end
+
+--- Run a frame's script as the client would: script(frame, ...).
+function M.run_script(frame, name, ...)
+  local script = frame._scripts[name]
+  assert(script, "no " .. tostring(name) .. " script")
+  return script(frame, ...)
+end
+
+local function CreateFrame(frameType, name, parent, template)
   assert(type(frameType) == "string", "CreateFrame: frameType must be a string")
   local frame = setmetatable({
     _type = frameType,
     _name = name,
     _parent = parent,
+    _template = template,
     _events = {},
     _scripts = {},
+    _points = {},
     _shown = true,
   }, Frame)
   state.frames[#state.frames + 1] = frame
@@ -301,6 +354,33 @@ local C_AddOns = {
 }
 
 -- ---------------------------------------------------------------------------
+-- hooksecurefunc: a post-hook, as in the client: the original runs first
+-- with the caller's arguments and its results are returned; then the hook
+-- runs with the same arguments. hooksecurefunc(name, fn) or
+-- hooksecurefunc(table, name, fn).
+
+local function hooksecurefunc(target, name, hook)
+  if hook == nil then
+    target, name, hook = _G, target, name
+  end
+  local original = target[name]
+  assert(type(original) == "function", "hooksecurefunc: " .. tostring(name) .. " is not a function")
+  assert(type(hook) == "function", "hooksecurefunc: hook must be a function")
+  state.hooks[#state.hooks + 1] = name
+  local function pack(...) return { n = select("#", ...), ... } end
+  rawset(target, name, function(...)
+    local results = pack(original(...))
+    hook(...)
+    return unpack(results, 1, results.n)
+  end)
+end
+
+--- Names hooked with hooksecurefunc since the last reset, in order.
+function M.hooks()
+  return state.hooks
+end
+
+-- ---------------------------------------------------------------------------
 -- Combat lockdown (a flag only; we never model combat itself)
 
 local function InCombatLockdown()
@@ -370,6 +450,7 @@ local function api()
     debugstack = debugstack,
     DEFAULT_CHAT_FRAME = chat_frame,
     C_AddOns = C_AddOns,
+    hooksecurefunc = hooksecurefunc,
     -- WoW's global alias for os.date (os itself is not in the client).
     date = os.date,
   }
@@ -393,6 +474,7 @@ function M.reset()
     inCombat = false,
     errors = {},
     chat = {},
+    hooks = {},
     metadata = M.default_metadata,
     globals = state and state.globals or {},
   }

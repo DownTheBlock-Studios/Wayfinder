@@ -35,8 +35,13 @@
 --   quest_turnin  q, xp, mo (money), tl, c or o, nm (NPC or object seen at
 --               QUEST_COMPLETE while its frame was shown), ro (choice item
 --               IDs offered), rf (fixed reward item IDs), ch, ci (chosen
---               choice index and item ID, only when the engine's own reward
---               automation picked it and said so in RXP_QUEST_TURNIN)
+--               choice index and item ID: from the GetQuestReward post-hook
+--               of Modules/RewardHook.lua, whoever clicked; without it, from
+--               the engine's own RXP_QUEST_TURNIN when its automation picked)
+--   combat      s (seconds in combat), cs (recording t when it began), ct
+--               (true: cut by a logout or /reload); written at combat end,
+--               only with the recorderCombat option (default on). Off, the
+--               PLAYER_REGEN_* events are not registered.
 --   level       nl (new level)
 --   zone        zn, sz (zone and subzone text) when either or the map changes
 --   flight      fr, to (taxi node IDs), frn, ton (node names the engine
@@ -46,14 +51,19 @@
 --               unconfirmed). A flight with no landing within its limit, or
 --               cut by a loading screen, is dropped with no event.
 --   hearth      to (bind location)   bind  to (new bind location)
---   death       (PLAYER_DEAD only)   mark  tx (the player's text)
+--   death       (PLAYER_DEAD only)
+--   mark        tx (the player's text); from the Quick notes panel also tg
+--               (tag), st, sid (active guide step), c or o (target's
+--               creature or object ID), through Recorder.Mark
 --   p           wx, wy, wi: a path sample, written only when the player moved
 --               more than the threshold since the last one
 -- Rules: no combat state (health, auras, cooldowns, threat, target or enemy
--- data, combat log, chat, PLAYER_REGEN_*); no time in combat; no character
--- name or realm; no other players: a GUID only counts when it parses as a
--- creature or object, and only its ID is kept (EventWriter.ParseGuid). Every
--- value the client may mark "secret" is checked before use.
+-- data, combat log, chat); the one exception (G2, approved 2026-12-07) is
+-- combat start and end times from PLAYER_REGEN_DISABLED / _ENABLED, written
+-- as the combat event and used for nothing else. No character name or
+-- realm; no other players: a GUID only counts when it parses as a creature
+-- or object, and only its ID is kept (EventWriter.ParseGuid). Every value
+-- the client may mark "secret" is checked before use.
 -- Licence: CC BY-NC-SA 4.0, Wayfinder contributors
 -- Date: 2026-12-07
 
@@ -81,6 +91,11 @@ local FLIGHT_MARGIN, FLIGHT_CEILING = 120, 1200
 local TURNIN_KEEP_SECONDS = 120 -- QUEST_COMPLETE data waits this long for QUEST_TURNED_IN
 local MAX_MARK = 300
 local MAX_TEXT = 200
+local COMBAT_OPTION = "recorderCombat"
+-- Registered only while recording with the combat option on.
+local COMBAT_EVENTS = { "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED" }
+-- A pull longer than this is not written (no bogus duration from a missed end).
+local MAX_COMBAT_SECONDS = 1800
 
 -- Upstream messages, spelled as upstream sends them (the build renames them
 -- together with the engine).
@@ -132,6 +147,8 @@ local flight -- { at, fr, to, es, sx, sy, si, sm } from RXP_FLIGHT_START to land
 local lastSample -- { wx, wy, wi } of the last path sample
 local lastZone -- "map|zone|subzone" of the last zone event
 local xp = {} -- { cur, max, total }
+local combat = EventWriter.CombatClock(MAX_COMBAT_SECONDS)
+local combatOn = false -- the combat events are registered
 
 -- ---------------------------------------------------------------------------
 -- Readers (secret-safe)
@@ -410,9 +427,22 @@ local function onQuestComplete()
 end
 
 -- RXP_QUEST_TURNIN: the engine picked the reward itself (RXPGuides.lua:945-1020).
+-- The engine calls GetQuestReward just before it, so a hook record of the
+-- same quest is kept (it also has the item IDs).
 local function onEngineTurnIn(questId, numChoices, chosen)
     questId, numChoices, chosen = number(questId), number(numChoices), number(chosen)
-    if questId and numChoices and numChoices > 1 and chosen then choices[questId] = { at = now(), ch = chosen } end
+    if not (questId and numChoices and numChoices > 1 and chosen) then return end
+    local seen = choices[questId]
+    if seen and seen.hook and now() - seen.at <= TURNIN_KEEP_SECONDS then return end
+    choices[questId] = { at = now(), ch = chosen }
+end
+
+-- RewardHook: GetQuestReward was called (the player's click or the engine's
+-- automation) for info.q; only a real choice (two or more offered) counts.
+local function onReward(info)
+    if not recording or type(info) ~= "table" or not number(info.q) then return end
+    if not (info.ch and type(info.ro) == "table" and #info.ro > 1) then return end
+    choices[info.q] = { at = info.at or now(), ch = info.ch, ci = info.ci, hook = true }
 end
 
 -- QUEST_TURNED_IN (questID, xpReward, moneyReward).
@@ -432,7 +462,11 @@ local function onQuestTurnedIn(questId, xpReward, moneyReward)
     if choice and t - choice.at <= TURNIN_KEEP_SECONDS then
         fields.ch = choice.ch
         local offered = seen and seen.ro
-        if offered and offered[choice.ch] and offered[choice.ch] > 0 then fields.ci = offered[choice.ch] end
+        if choice.ci then
+            fields.ci = choice.ci
+        elseif offered and offered[choice.ch] and offered[choice.ch] > 0 then
+            fields.ci = offered[choice.ch]
+        end
     end
     write("quest_turnin", fields)
 end
@@ -522,6 +556,35 @@ local function onObjective(element)
 end
 
 -- ---------------------------------------------------------------------------
+-- Combat time (G2: start and end times only)
+
+-- Close the open pull at time at and write it; cut: ended by a logout or
+-- /reload rather than by PLAYER_REGEN_ENABLED. A pull over the limit is
+-- dropped.
+local function closeCombat(at, cut)
+    local start, seconds = combat:Stop(at)
+    if not (start and seconds) then return end
+    write("combat", { s = seconds, cs = round1(start - stream.origin), ct = cut or nil }, nil, at)
+end
+
+-- Register or unregister the combat events (only while recording);
+-- turning them off forgets an open pull.
+local function setCombat(on)
+    on = (on and recording and frame ~= nil) and true or false
+    if on == combatOn then return end
+    combatOn = on
+    for _, event in ipairs(COMBAT_EVENTS) do
+        if on then frame:RegisterEvent(event) else frame:UnregisterEvent(event) end
+    end
+    combat:Reset()
+end
+
+-- Core's "option" notification (subscribed while the module is on).
+local function onOption(key, value)
+    if key == COMBAT_OPTION then setCombat(value) end
+end
+
+-- ---------------------------------------------------------------------------
 -- Path sampler
 
 local function distance(a, wx, wy, wi)
@@ -590,6 +653,10 @@ local function onEvent(_, event, ...)
         write("bind", { to = bindLocation() })
     elseif event == "PLAYER_DEAD" then
         write("death", {})
+    elseif event == "PLAYER_REGEN_DISABLED" then
+        if combatOn then combat:Start(now()) end
+    elseif event == "PLAYER_REGEN_ENABLED" then
+        if combatOn then closeCombat(now()) end
     elseif event == "PLAYER_LOGOUT" then
         Recorder.Stop("logout")
     end
@@ -609,6 +676,9 @@ end
 local function unregister()
     stopTicker()
     dropFlight()
+    combatOn = false
+    combat:Reset()
+    if WF.RewardHook then WF.RewardHook.Unsubscribe(MODULE_ID) end
     if baselineTimer then
         baselineTimer:Cancel()
         baselineTimer = nil
@@ -659,6 +729,9 @@ function Recorder.Start(resume)
     if not frame then frame = CreateFrame("Frame") end
     frame:SetScript("OnEvent", WF:Guard(MODULE_ID, onEvent))
     for _, event in ipairs(EVENTS) do frame:RegisterEvent(event) end
+    combatOn = false
+    setCombat(WF:GetOption(COMBAT_OPTION))
+    if WF.RewardHook then WF.RewardHook.Subscribe(MODULE_ID, onReward) end
     if type(addon.RegisterMessage) == "function" then
         -- The engine's wrapper calls fn(message, ...) and needs a function
         -- (RXPGuides.lua:64-77).
@@ -699,6 +772,10 @@ end
 --- recording on, so the next login or /reload resumes it).
 function Recorder.Stop(why)
     if not recording then return false end
+    -- A pull still open at a logout or /reload ends here (ct); otherwise it
+    -- is dropped with the recording's stop.
+    if why == "logout" and combatOn then closeCombat(now(), true) end
+    if not recording then return false end -- the recording filled up
     write("rec_stop", { why = why })
     recording = false
     generation = generation + 1
@@ -709,6 +786,17 @@ end
 
 function Recorder.IsRecording()
     return recording
+end
+
+--- Write a mark (the Quick notes panel): fields tx (text, cut to the mark
+--- limit), tg, st, sid, c or o. Returns the event number, or false when not
+--- recording (or the recording is full).
+function Recorder.Mark(fields)
+    if not recording or type(fields) ~= "table" then return false end
+    local copy = {}
+    for key, value in pairs(fields) do copy[key] = value end
+    if type(copy.tx) == "string" then copy.tx = trimUtf8(copy.tx, MAX_MARK) end
+    return write("mark", copy)
 end
 
 --- The writer stream while the module is on (for specs and commands).
@@ -784,6 +872,7 @@ local function slashRecord(rest)
 end
 
 Recorder.EVENTS = EVENTS
+Recorder.COMBAT_EVENTS = COMBAT_EVENTS
 Recorder.MESSAGES = MESSAGES
 Recorder.DEFAULT_EVERY = DEFAULT_EVERY
 Recorder.DEFAULT_MOVE = DEFAULT_MOVE
@@ -793,12 +882,22 @@ WF:RegisterModule(MODULE_ID, {
     desc = "For contributors: /wf record on records quests (with their givers and coordinates), objective "
         .. "progress, flights, hearths, zones, levels, deaths and your path into the saved variables, so "
         .. "tools/compile-recording can turn the session into a draft guide. Nothing leaves your computer; no "
-        .. "chat, combat data, character name or other players are recorded.",
+        .. "chat, character name or other players are recorded; of combat, only when fights start and end.",
     default = false,
+    options = {
+        {
+            key = COMBAT_OPTION,
+            title = "Record time in combat",
+            desc = "While recording, records when each fight starts and ends (nothing else about it). Off: the "
+                .. "combat events are not registered.",
+            default = true,
+        },
+    },
     OnEnable = function()
         stream = EventWriter.Open(STREAM_KEY, { version = STREAM_VERSION, label = "recorder", policy = "stop",
             defaultCap = DEFAULT_CAP, minCap = MIN_CAP, maxCap = MAX_CAP, onFull = onFull })
         if not stream then error("recorder: saved variables are not loaded", 0) end
+        WF:On("option", onOption)
         -- A recording that was on at logout or /reload goes on.
         if stream.saved.rec == true then
             if stream.saved.full then
@@ -809,6 +908,7 @@ WF:RegisterModule(MODULE_ID, {
         end
     end,
     OnDisable = function()
+        WF:Off("option", onOption)
         Recorder.Stop("off")
         recording = false
         unregister()
