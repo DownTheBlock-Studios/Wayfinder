@@ -138,13 +138,22 @@ is in `docs/TEST_CARDS.md`. The P2 gate needs Don's run.
 
 | # | Question | Owner | Plan |
 |---|---|---|---|
-| G1 | Is logging the player's own death (`PLAYER_DEAD`) allowed under "No combat logic"? It reads no health or enemy data, and FIELD_LOG.md lists a death event | Don | Kept for now in the field log and the recorder. Remove on Don's word |
-| G2 | May the addon log time in combat (combat start and end times only) to measure time per pull? | Don | Not built. Needs Don to relax the rule for logging only |
-| G3 | The analyzer proposes a coordinate fix after two or more drifted completions, or one of 75 yards or more. Is 75 the right "clear margin"? | Don | Constant in `tools/analyze-log/analyze.ts` |
-| G4 | A quest reward picked by hand is not recorded; the engine has no hook, and adding one means hooking `GetQuestReward` | Don | Leave, or approve a display-only hook |
 | G5 | Inn binds are recorded but the draft guide cannot write a `.home` step: it needs an area ID the recorder cannot read | CC | Find the area ID source in the dump or self-test results |
 | G6 | Do `QUEST_REMOVED`, `UnitOnTaxi`, `PLAYER_CONTROL_GAINED` at landing, `C_QuestLog.IsOnQuest` and objective reads for quests under a collapsed header behave on Forever as the code assumes? | Don (T2b) | Each has a safe fallback; the log shows which path ran |
-| G7 | `tools/compile-recording` and the analyzer's travel table treat unconfirmed flight legs (`uc`) like confirmed ones | CC | Flag them in both outputs |
+
+## H. Raised by the security audit and the logging additions (2026-12-07)
+
+| # | Question | Owner | Plan |
+|---|---|---|---|
+| H1 | What form does the sender name of an addon message take on Forever ("First", "First Last", with realm)? The announce check added 2026-12-07 drops a message whose sender does not match the announced name, so a mismatch in form silently idles the party and version features | Don (two accounts) | With `debug` on, the line "Ignored announce: sender …" shows the form. Adjust the check to it |
+| H2 | Upstream keys party members by `UnitName("partyN")` while announces are keyed by the full name; on Forever these may differ, so upstream's party detection may not match | CC | Check with H1's result |
+| H3 | Should "Enable Group Settings" also turn on `announceSelfToParty`? | Don | Off unless Don says so |
+| H4 | Step-sync (beta) has no cap on the size after decompression; the comms library's message size limit and the client's decompression bound were not determined | CC | Read AceComm/ChatThrottleLib; add a cap if none |
+| H5 | `.buy` steps buy from a merchant with no setting to turn it off; the innkeeper bind is confirmed from a frame update, not a click. Both are upstream behaviour | Don | Keep as upstream, or add toggles |
+| H6 | Upstream's saved variables hold the character GUID, name and realm, and the names of party members seen. Our modules scrub names; upstream's do not | Don | Leave, or scrub at logout |
+| H7 | Does a click in the 3D world take keyboard focus from an edit box on Forever, and is `IsMouseOver` true on a panel while a child button is clicked? The Quick notes panel's close-on-click-away relies on both | Don (T2c) | Esc always closes |
+| H8 | Is the quest frame's reward data still readable when the post-hook on `GetQuestReward` runs, and is `GetQuestReward` called for a turn-in with no reward choice? | Don (T2c) | `ro` missing in the log means no |
+| H9 | The Quick notes panel has no key binding: adding one means editing upstream's `Bindings.xml` | Don | Skip, or accept the larger upstream diff |
 
 ## Closed
 
@@ -157,3 +166,8 @@ is in `docs/TEST_CARDS.md`. The P2 gate needs Don's run.
 | D2.1 | How does Wayfinder coexist with RestedXP given the guide files' global calls? | A script rewrites the two global names in upstream guide files at every upstream sync | Don, 2026-11-17 | 2026-11-17 |
 | D3.1 | Upstream's release workflow on the fork | Removed from the fork (`.github/workflows/package.yml`) before the first push | Gate report § 6 item 11, approved by Don 2026-11-17 | 2026-11-17 |
 | D3.2 | May Claude Code push to the fork? | Yes | Don, 2026-11-17 | 2026-11-17 |
+| G1 | Is logging the player's own death allowed? | Yes, kept | Don, 2026-12-07: record everything that can be recorded automatically | 2026-12-07 |
+| G2 | May the addon log time in combat? | Yes: start and end times only, for logging; no other combat data and no behaviour change | Don, 2026-12-07 | 2026-12-07 |
+| G3 | Coordinate-fix threshold | Left to Claude Code's judgement by Don. Rule in FIELD_LOG § 4 | Don, 2026-12-07 | 2026-12-07 |
+| G4 | Record hand-picked quest rewards with a hook on `GetQuestReward`? | Yes, as a post-hook | Don, 2026-12-07 | 2026-12-07 |
+| G7 | Unconfirmed flight legs treated like confirmed ones | Flagged and excluded from timing in both tools | Built 2026-12-07 | 2026-12-07 |

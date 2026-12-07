@@ -132,5 +132,39 @@ Send back: the Result column and any error text. Claude Code then runs
 the per-character SavedVariables file.
 
 The recorder is off unless you turn it on. It logs your own quest progress,
-position trail, flights, hearths and deaths. It never logs other players,
-chat, or anything about combat.
+position trail, flights, hearths, deaths and the start and end time of each
+fight. It never logs other players, chat, or anything else about combat.
+
+## T2c — combat time, reward choice, quick notes (about 15 minutes, after T2b)
+
+Same install as T2 (rebuild with `install.ps1 -DevSeeds` first; these
+features were added on 2026-12-07).
+
+| # | Do | Expect | Result |
+|---|---|---|---|
+| 1 | Target any NPC, type `/wf selftest` | Summary line as in T2. Write down the three numbers | |
+| 2 | Type `/wf modules` | The list now includes `notepanel`, on | |
+| 3 | Look for a small Wayfinder note button. Drag it somewhere | It moves | |
+| 4 | Click the button | A small panel opens with six tag buttons and a text box you can type in at once | |
+| 5 | Type a few words, press Enter | The panel closes; a confirmation with an event number | |
+| 6 | Target an NPC, open the panel, click the tag "wrong spot" | The panel closes; a confirmation | |
+| 7 | Open the panel, type something, then click in the game world | The panel closes and nothing is saved. Say if it stays open instead | |
+| 8 | Open the panel, press Esc | It closes; your movement keys work | |
+| 9 | Start a fight, open the panel during it, close it with Esc | It opens and closes with no error | |
+| 10 | Kill two or three mobs, one fight at a time | No error | |
+| 11 | Turn in a quest that offers a choice of rewards; pick one by hand. Write down which item you took | No error; you get the item you picked | |
+| 12 | Accept one quest and turn in one quest that has no reward choice | No error | |
+| 13 | Type `/reload` | No error. The note button is where you left it | |
+
+Optional, needs a second account in your party running Wayfinder: with
+everything at defaults, `/reload` on both. Expect no error and no "new
+version" line in chat. Take a flight: expect no "Flying to …" line in party
+chat.
+
+Send back: the Result column, the reward you picked in row 11, and any error
+text. Claude Code then checks the log for one `combat` event per fight, the
+reward on the turn-in, and the notes with their step and target.
+
+Privacy settings changed on 2026-12-07, both now off by default (Options →
+Communications): "Share my level and addon version with party" and the
+flight announcement to party chat.

@@ -22,7 +22,10 @@ actually happened. They share one event writer.
   written to disk only at logout or `/reload`. Test cards must end with
   `/reload`.
 - Forever hides combat state from addons. The log never contains health,
-  auras, cooldowns or enemy casts, and must not try to read them.
+  auras, cooldowns or enemy casts, and must not try to read them. The one
+  thing it records about fights is when each began and ended (Don,
+  2026-12-07), taken from `PLAYER_REGEN_DISABLED` and `PLAYER_REGEN_ENABLED`.
+  Nothing in the addon changes behaviour because of it.
 - Size: ring buffer per character, default cap 20,000 events, oldest dropped
   first. Field names are short keys; positions are rounded to 0.1.
 - Privacy: no chat, no other players' names. Character name and realm are
@@ -58,6 +61,31 @@ Every event has `t` (seconds since session start), `lv` (level), `m`
 | `error` | message, stack, module, count | Lua errors in our code |
 | `blocked` | function name, addon | `ADDON_ACTION_BLOCKED` / `FORBIDDEN`: taint bugs |
 | `note` | text, current step id | The player's own words: `/wf note <text>` or the "report a problem" button |
+| `combat` | seconds in combat, start time, cut short? | Time per pull, per step and per level |
+
+Added 2026-12-07 (untested in client):
+
+- `combat` is written once when a fight ends: `s` seconds (to 0.1), `cs`
+  the `t` at which it began, `ct = true` when a logout or `/reload` cut it
+  short. A fight end with no start seen is ignored, so the part of a fight
+  after a `/reload` is not recorded. A fight longer than 1,800 seconds is
+  dropped and a `probe` with id `fieldlog.combat` is written. Option
+  "Record time in combat" (`fieldlogCombat`, `recorderCombat`), default on.
+- `quest_turnin` carries the reward picked: `ch` chosen index, `ci` chosen
+  item ID, `ro` the item IDs offered (0 where a link could not be read).
+  They come from a post-hook on `GetQuestReward` (`Modules/RewardHook.lua`)
+  and are set only when a choice was offered.
+- `step_done` carries `fo = true` for an accept or turn-in step whose quest
+  event was seen with the quest or gossip frame open, and `wx`, `wy` (world
+  position in yards). With `fo` set, the position is the one captured at the
+  quest event, not at the moment the step closed.
+- `note` from the Quick notes panel (`Modules/NotePanel.lua`, module
+  `notepanel`) carries `tx` text, `tg` tag (`spot`, `unclear`, `hard`,
+  `missing`, `faster`, `bug`), `st`, `sid`, and `c` or `o`, the creature or
+  object ID of the current target. Nothing is recorded for a player target.
+  `/wf note` with no text opens the panel; `/wf notes reset` restores the
+  button's position. When the recorder is running the note is also written
+  there as a mark.
 
 Step events (added 2026-12-07, `Modules/FieldLogSteps.lua`; untested in
 client). The step id `st` is `<guide key>#<step index>`: the engine's
@@ -90,8 +118,17 @@ The report has fixed sections so runs can be compared:
 1. **Errors and blocked actions**, grouped by message, with counts and the
    step that was active.
 2. **Guide data corrections**
-   - coordinate drift: steps completed more than 25 yards from their target,
-     with the median completion position as the proposed fix;
+   - coordinate drift (rule of 2026-12-07; constants in
+     `tools/analyze-log/analyze.ts`):
+     - accept and turn-in steps completed with the quest frame open (`fo`):
+       a fix is proposed from one sample 20 yards or more from the target,
+       provided such samples outnumber the frame-open samples under 20
+       yards; two or more must agree within 15 yards;
+     - every other step: a fix needs two or more drifted samples that agree
+       within 15 yards and are the majority of the step's completions. One
+       sample 75 yards or more off is listed for review only;
+     - logs written before 2026-12-07 lack `fo`, `wx` and `wy` and never
+       propose a fix;
    - quest never offered (`quest_absent`): list with level and race;
    - quests accepted or turned in that the guide does not contain;
    - quest XP that differs from the workbook value;
@@ -99,7 +136,10 @@ The report has fixed sections so runs can be compared:
 3. **Pace**
    - XP per hour per guide segment, and the ten slowest steps by XP per
      minute;
-   - travel time by leg; deaths by step;
+   - travel time by leg (unconfirmed `uc` legs are flagged and left out of
+     the minimum, median and maximum); deaths by step;
+   - time in combat: pulls, combat time and share per session, level and
+     step;
    - level timeline against the planned bands.
 4. **Choices**: which optional tasks, gear hunts and suggested talents were
    taken, and the time each cost.
