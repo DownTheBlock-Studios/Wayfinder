@@ -134,6 +134,18 @@ is in `docs/TEST_CARDS.md`. The P2 gate needs Don's run.
 | F6 | Header-comment format for our guides and the "no inline `--` notes" rule were chosen by the linter's author | Don | Approve or change (`tools/lint-guides/rules.ts`) |
 | F7 | `Horde-01-12_Durotar.lua:36` has a malformed coordinate (`-623.92.00`); 13 dead `#next` links and 40 never-loading guides exist upstream | CC (P3) | Recorded in the linter baseline. Fix in our guide layer, or report upstream |
 
+## G. Raised while building step events and the recorder (2026-12-07)
+
+| # | Question | Owner | Plan |
+|---|---|---|---|
+| G1 | Is logging the player's own death (`PLAYER_DEAD`) allowed under "No combat logic"? It reads no health or enemy data, and FIELD_LOG.md lists a death event | Don | Kept for now in the field log and the recorder. Remove on Don's word |
+| G2 | May the addon log time in combat (combat start and end times only) to measure time per pull? | Don | Not built. Needs Don to relax the rule for logging only |
+| G3 | The analyzer proposes a coordinate fix after two or more drifted completions, or one of 75 yards or more. Is 75 the right "clear margin"? | Don | Constant in `tools/analyze-log/analyze.ts` |
+| G4 | A quest reward picked by hand is not recorded; the engine has no hook, and adding one means hooking `GetQuestReward` | Don | Leave, or approve a display-only hook |
+| G5 | Inn binds are recorded but the draft guide cannot write a `.home` step: it needs an area ID the recorder cannot read | CC | Find the area ID source in the dump or self-test results |
+| G6 | Do `QUEST_REMOVED`, `UnitOnTaxi`, `PLAYER_CONTROL_GAINED` at landing, `C_QuestLog.IsOnQuest` and objective reads for quests under a collapsed header behave on Forever as the code assumes? | Don (T2b) | Each has a safe fallback; the log shows which path ran |
+| G7 | `tools/compile-recording` and the analyzer's travel table treat unconfirmed flight legs (`uc`) like confirmed ones | CC | Flag them in both outputs |
+
 ## Closed
 
 | # | Question | Answer | Evidence | Date |

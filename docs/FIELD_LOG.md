@@ -47,6 +47,7 @@ Every event has `t` (seconds since session start), `lv` (level), `m`
 | `xp` | amount, source (quest, kill, explore, other) | XP per hour by segment and by source |
 | `level` | new level, /played seconds | Pace against the plan |
 | `travel` | kind (flight, hearth, boat, zeppelin, death run), from, to, seconds | Travel-time assumptions |
+| | Built 2026-12-07: flight and hearth only. A flight leg carries `uc = true` when the landing could not be confirmed. A flight dropped without a leg writes a `probe` with id `fieldlog.flight` | |
 | `death` | step id | Steps that are too dangerous at the planned level |
 | `train` | spell id, rank, cost | Trainer data on the Spell IDs tab |
 | `talent` | talent, rank, matched suggestion? | Whether players follow the build |
@@ -57,6 +58,22 @@ Every event has `t` (seconds since session start), `lv` (level), `m`
 | `error` | message, stack, module, count | Lua errors in our code |
 | `blocked` | function name, addon | `ADDON_ACTION_BLOCKED` / `FORBIDDEN`: taint bugs |
 | `note` | text, current step id | The player's own words: `/wf note <text>` or the "report a problem" button |
+
+Step events (added 2026-12-07, `Modules/FieldLogSteps.lua`; untested in
+client). The step id `st` is `<guide key>#<step index>`: the engine's
+`guide.key` (`group|subgroup|name`) and `step.index`, the step's position in
+the guide's step list. It is stable across `/reload` for one guide version
+and class. Each step event also carries `sid`, the engine's own
+`step.stepId` (guide line number plus a guide hash), and `step_show` the
+step's label `lb`. Short keys: `kd` kind (the step's main element tag),
+`q` quest, `gm`/`gx`/`gy` first goto target (UiMapID, map percent), `gn`
+number of goto targets, `sk` sticky, `s` seconds on step, `d` yards from the
+target at completion, `how` auto or manual, `rs` skip reason, `to` the step
+the engine moved to, `rl` the seconds span a `/reload` (logged-out time is
+not counted). Travel: `kd` flight (`fr`, `to` taxi node IDs, `s`, `es` the
+engine's estimate) or hearth (`to` bind location); boats, zeppelins and
+death runs are not recorded. All hook points are the engine's own messages
+(see the file header).
 
 Errors: wrap our module entry points and event handlers in a guarded call
 that logs message and stack, then re-raises to the default handler. If

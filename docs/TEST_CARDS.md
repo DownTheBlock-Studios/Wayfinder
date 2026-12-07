@@ -110,3 +110,27 @@ and writes the results to `docs/research/selftest-<date>.md`.
 What the three modules never do: read health, auras, cooldowns or enemy
 data; send anything anywhere; store your character name or realm (unless
 you turn that option on).
+
+## T2b — step events and the recorder (about 20 minutes, after T2)
+
+Same install as T2. On the Troll Warrior with the Durotar guide loaded:
+
+| # | Do | Expect | Result |
+|---|---|---|---|
+| 1 | Type `/wf modules recorder on`, then `/wf record on` | "recording started" | |
+| 2 | Follow the guide for three or four steps: accept, kill or collect, turn in | Steps tick as in T1. No error | |
+| 3 | Skip one step by hand | No error | |
+| 4 | Type `/wf record mark test mark` | A confirmation | |
+| 5 | If you have a flight path, take one flight | No error on take-off or landing | |
+| 6 | Type `/wf record status` | An event count above zero, not full | |
+| 7 | Type `/reload`, then `/wf record status` | Still recording after the reload | |
+| 8 | Type `/wf record off`, then `/reload` | "recording stopped"; no error | |
+
+Send back: the Result column and any error text. Claude Code then runs
+`npm run analyze:log` (step timing, coordinate drift, travel legs) and
+`npm run compile:recording` (a DRAFT guide and an XP-per-hour report) on
+the per-character SavedVariables file.
+
+The recorder is off unless you turn it on. It logs your own quest progress,
+position trail, flights, hearths and deaths. It never logs other players,
+chat, or anything about combat.
