@@ -2,6 +2,10 @@
 // Modules/FieldLog.lua) into the fixed-section report of docs/FIELD_LOG.md
 // section 4. Pure functions only; index.ts does the file I/O.
 //
+// Step sections (coordinate drift, quests never offered, manual ticks and
+// skips, slowest steps, travel, deaths) read the step events of
+// Modules/FieldLogSteps.lua; see walkSteps and coordinateDrift below.
+//
 // Matching rules:
 //   * Events are ordered by linearising the ring buffer (head, count, cap);
 //     a damaged ring falls back to sorting by the sequence number `n`.
@@ -61,7 +65,15 @@ export interface ReportInput {
   previous?: PreviousSummary;
 }
 
-export const NO_DATA = "_No data at this stage: needs step events (FIELD_LOG section 3), not built yet._";
+export const NO_DATA = "_No data at this stage: needs events the field log does not record yet (FIELD_LOG section 3)._";
+/** A step completed farther than this from its goto target is listed as coordinate drift. */
+export const DRIFT_YARDS = 25;
+/** One drifted completion is enough for a proposed edit only at this distance or more. */
+export const CLEAR_MARGIN_YARDS = 75;
+/** xp events are written up to ~1.5 s after the gain (FieldLog holds and coalesces them). */
+export const XP_LAG_SECONDS = 2;
+/** Steps with less logged time than this are left out of the slowest-steps ranking. */
+export const SLOW_MIN_SECONDS = 60;
 export const SUMMARY_MARK = "analyze-log:summary";
 export const QUEST_TABS = ["riverglades-quests", "shendralas-quests"];
 
@@ -325,6 +337,162 @@ function pace(sessions: Session[]): { rows: PaceRow[]; levels: Map<number, Level
   return { rows, levels: new Map([...levels.entries()].sort(([a], [b]) => a - b)) };
 }
 
+// ---------------------------------------------------------------------------
+// Steps (step_show / step_done / step_skip, written by Modules/FieldLogSteps.lua)
+//
+// A step id (st) is "<guide key>#<step index>". A visit runs from a
+// step_show to the step_done or step_skip with the same st; it survives a
+// session boundary only when the next session shows it resumed (a /reload
+// continues the visit without a new step_show and flags its close rl).
+// The "current" step at any moment is the most recently shown open visit
+// that is not sticky. XP is credited to the current step, except that an
+// xp event within XP_LAG_SECONDS after a non-sticky step closed (same
+// session) belongs to that step: FieldLog writes XP after a short hold, so
+// turn-in XP lands just after the turn-in step closes.
+
+export interface Visit {
+  st: string;
+  sticky: boolean;
+  show?: LogEvent;
+  close?: LogEvent;
+  xp: number;
+}
+
+export interface StepWalk {
+  visits: Visit[]; // closed visits, in close order
+  shows: Map<string, LogEvent>; // latest step_show per st
+  activeAt: Map<number, string>; // event n -> st current when it was written (errors, deaths, notes)
+}
+
+/**
+ * The step ids a session shows as resumed: a step_done or step_skip with
+ * rl === true (FieldLogSteps flags a visit continued across a /reload) that
+ * comes before any step_show of the same step in that session.
+ */
+function resumedIn(session: Session): Set<string> {
+  const resumed = new Set<string>();
+  const shown = new Set<string>();
+  for (const event of session.events) {
+    const st = str(event.st);
+    if (!st) continue;
+    if (event.k === "step_show") shown.add(st);
+    else if ((event.k === "step_done" || event.k === "step_skip") && event.rl === true && !shown.has(st)) resumed.add(st);
+  }
+  return resumed;
+}
+
+/**
+ * Walk the steps of one log's sessions in order. Open visits are closed
+ * (dropped, unlogged) at each session boundary unless the new session shows
+ * the same step resumed (resumedIn), and all of them when the guide changes:
+ * a step_skip with rs "guide", or a step_show of another guide key.
+ */
+export function walkSteps(sessions: Session[]): StepWalk {
+  const visits: Visit[] = [];
+  const shows = new Map<string, LogEvent>();
+  const activeAt = new Map<number, string>();
+  let open: Visit[] = []; // in show order
+  let lastClosed: { visit: Visit; session: Session; t: number } | undefined;
+  const current = (): Visit | undefined => {
+    for (let i = open.length - 1; i >= 0; i--) if (!open[i]!.sticky) return open[i];
+    return undefined;
+  };
+  for (const session of sessions) {
+    const resumed = resumedIn(session);
+    open = open.filter((v) => resumed.has(v.st));
+    for (const event of session.events) {
+      const t = num(event.t) ?? 0;
+      const st = str(event.st);
+      if (event.k === "step_show" && st) {
+        const key = splitStep(st).key;
+        // Another guide: nothing of the old one is open any more.
+        open = open.filter((v) => v.st !== st && splitStep(v.st).key === key);
+        open.push({ st, sticky: event.sk === true, show: event, xp: 0 });
+        shows.set(st, event);
+      } else if ((event.k === "step_done" || event.k === "step_skip") && st) {
+        const index = open.findIndex((v) => v.st === st);
+        const visit = index >= 0 ? open.splice(index, 1)[0]! : { st, sticky: false, xp: 0 };
+        visit.close = event;
+        visits.push(visit);
+        if (!visit.sticky) lastClosed = { visit, session, t };
+        if (event.k === "step_skip" && event.rs === "guide") {
+          // The old guide was replaced (its skips can come after the new guide's first step_show).
+          const key = splitStep(st).key;
+          open = open.filter((v) => splitStep(v.st).key !== key);
+        }
+      } else if (event.k === "xp") {
+        const amount = num(event.a) ?? 0;
+        const recent = lastClosed && lastClosed.session === session && t - lastClosed.t <= XP_LAG_SECONDS;
+        const target = recent ? lastClosed!.visit : current();
+        if (target) target.xp += amount;
+      } else {
+        const active = current() ?? open.at(-1);
+        if (active) activeAt.set(event.n, active.st);
+      }
+    }
+  }
+  return { visits, shows, activeAt };
+}
+
+const median = (values: number[]): number => {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+};
+const round1 = (n: number): number => Math.round(n * 10) / 10;
+/** "<guide key>#<index>" split into key and index. */
+const splitStep = (st: string): { key: string; index: string } => {
+  const at = st.lastIndexOf("#");
+  return at < 0 ? { key: st, index: "?" } : { key: st.slice(0, at), index: st.slice(at + 1) };
+};
+
+export interface Drift {
+  st: string;
+  label: string;
+  target?: { m: number; x?: number; y?: number; gn?: number; show: LogEvent };
+  samples: LogEvent[]; // step_done events with a distance
+  drifted: LogEvent[]; // the ones over DRIFT_YARDS
+  proposal?: { m: number; x: number; y: number; from: LogEvent[] };
+  reason?: string; // why no edit is proposed
+}
+
+/** Coordinate drift per step, with a proposed position when the evidence is enough. */
+export function coordinateDrift(dones: LogEvent[], shows: Map<string, LogEvent>): Drift[] {
+  const out: Drift[] = [];
+  const byStep = groupBy(dones.filter((e) => num(e.d) !== undefined && str(e.st)), (e) => str(e.st)!);
+  for (const [st, samples] of byStep) {
+    const drifted = samples.filter((e) => num(e.d)! > DRIFT_YARDS);
+    if (!drifted.length) continue;
+    const show = shows.get(st);
+    const gm = num(show?.gm);
+    const drift: Drift = {
+      st,
+      label: show ? (str(show.lb) ?? (num(show.lb) !== undefined ? String(num(show.lb)) : "")) : "",
+      samples,
+      drifted,
+    };
+    if (show && gm !== undefined) drift.target = { m: gm, x: num(show.gx), y: num(show.gy), gn: num(show.gn), show };
+    const majority = drifted.length > samples.length - drifted.length;
+    const enough = (drifted.length >= 2 && majority) ||
+      (drifted.length === 1 && samples.length === 1 && num(drifted[0]!.d)! >= CLEAR_MARGIN_YARDS);
+    const onMap = drifted.filter((e) => num(e.m) === gm && num(e.x) !== undefined && num(e.y) !== undefined);
+    if (!drift.target) drift.reason = "no step_show with a goto target";
+    else if (drift.target.gn !== 1) drift.reason = `${drift.target.gn ?? "?"} goto targets: ambiguous`;
+    else if (!enough) drift.reason = `not enough evidence (needs 2 drifted samples as the majority, or one of ${CLEAR_MARGIN_YARDS}+ yd)`;
+    else if (onMap.length !== drifted.length) drift.reason = "completed on another map than the target's";
+    else {
+      drift.proposal = {
+        m: gm!,
+        x: round1(median(onMap.map((e) => num(e.x)!))),
+        y: round1(median(onMap.map((e) => num(e.y)!))),
+        from: onMap,
+      };
+    }
+    out.push(drift);
+  }
+  return out;
+}
+
 const perHour = (xp: number, seconds: number): string => (seconds > 0 ? fmt(Math.round((xp * 3600) / seconds)) : "-");
 const duration = (seconds: number): string => {
   const s = Math.round(seconds);
@@ -362,7 +530,25 @@ export function buildReport(input: ReportInput): Report {
     return { key, again: seenBefore.has(key), cells };
   };
 
-  const sessions = logs.flatMap((l) => splitSessions(l.events));
+  const perLog = logs.map((l) => splitSessions(l.events));
+  const sessions = perLog.flat();
+  // Steps are walked per log: a visit never spans two characters.
+  const walks = perLog.map(walkSteps);
+  const visits = walks.flatMap((w) => w.visits);
+  const shows = new Map<string, LogEvent>();
+  for (const w of walks) for (const [st, e] of w.shows) shows.set(st, e);
+  // Event numbers restart at 1 in every log, so the step open at an event is
+  // looked up in the walk of the log that session came from.
+  const walkOf = new Map<Session, StepWalk>();
+  perLog.forEach((logSessions, i) => {
+    for (const s of logSessions) walkOf.set(s, walks[i]!);
+  });
+  const stepAt = (session: Session, event: LogEvent): string => walkOf.get(session)?.activeAt.get(event.n) ?? "";
+  const labelOf = (st: string): string => {
+    const show = shows.get(st);
+    if (!show) return "";
+    return str(show.lb) ?? (num(show.lb) !== undefined ? String(num(show.lb)) : "");
+  };
   const totalEvents = logs.reduce((n, l) => n + l.events.length, 0);
   const dropped = logs.reduce((n, l) => n + (num(l.log.dropped) ?? 0), 0);
   const out: string[] = [];
@@ -398,10 +584,10 @@ export function buildReport(input: ReportInput): Report {
     const first = items[0]!;
     const last = items.at(-1)!;
     errorFindings.push(finding(`error:${mod}:${message}`, [mod, message, String(count), where(first.session, first.event),
-      where(last.session, last.event), evRef(items.map((i) => i.event))]));
+      where(last.session, last.event), evRef(items.map((i) => i.event)), stepAt(first.session, first.event)]));
   }
   out.push("### Lua errors", "");
-  out.push(...table(["Module", "Message", "Count", "First", "Last", "Events"], errorFindings, "None."));
+  out.push(...table(["Module", "Message", "Count", "First", "Last", "Events", "Step"], errorFindings, "None."));
   const blocked = groupBy(eventsOf(sessions, "blocked"), ({ event }) => `${str(event.ev) ?? "blocked"}\u0000${str(event.fn) ?? "?"}`);
   const blockedFindings: Finding[] = [];
   for (const [key, items] of blocked) {
@@ -428,12 +614,36 @@ export function buildReport(input: ReportInput): Report {
     const parts = ["pass", "fail", "missing", "skipped", "info"].map((k) => `${num(counts[k]) ?? 0} ${k}`);
     out.push(`Saved self-test report (WayfinderData.selftest): status ${str(input.selftest.status) ?? "?"}, ${parts.join(", ")}.`, "");
   }
-  out.push("Active step at the time of each error: " + NO_DATA, "");
+  out.push("Step: the guide step that was current when the error was first logged (blank when no step was open).", "");
 
   // 2. Guide data corrections ----------------------------------------------------
   out.push("## 2. Guide data corrections", "");
-  out.push("### Coordinate drift", "", NO_DATA, "");
-  out.push("### Quests never offered", "", NO_DATA, "");
+  out.push("### Coordinate drift", "");
+  const dones = eventsOf(sessions, "step_done").map((l) => l.event);
+  const drifts = coordinateDrift(dones, shows);
+  const driftFindings = drifts.map((d) => {
+    const target = d.target ? `${d.target.m} ${fmt(d.target.x ?? 0)}, ${fmt(d.target.y ?? 0)}` : "?";
+    const proposed = d.proposal ? `${d.proposal.m} ${fmt(d.proposal.x)}, ${fmt(d.proposal.y)}` : `- (${d.reason})`;
+    const distances = d.drifted.map((e) => num(e.d)!);
+    return finding(`drift:${d.st}`, [d.st, d.label, target, String(d.samples.length), String(d.drifted.length),
+      fmt(round1(median(distances))), proposed, evRef(d.drifted, 8)]);
+  });
+  out.push(...table(["Step", "Label", "Target (map x, y)", "Completions", `Over ${DRIFT_YARDS} yd`, "Median yd",
+    "Proposed (median position)", "Events"], driftFindings, dones.length ? "None." : "No step_done events."));
+  out.push(`Distances are in yards from the step's goto target at completion (step_done d). An edit is proposed only for a step with one goto target, when the drifted completions are on the target's map and are at least two and the majority, or one of ${CLEAR_MARGIN_YARDS}+ yd; it goes into the .patch.md file.`, "");
+
+  out.push("### Quests never offered", "");
+  const absentEvents = eventsOf(sessions, "quest_absent");
+  const absentFindings = [...groupBy(absentEvents, ({ event }) => String(num(event.q) ?? "?"))].map(([quest, items]) => {
+    const steps = [...new Set(items.map((i) => str(i.event.st) ?? "?"))].sort();
+    const waited = items.map((i) => num(i.event.s) ?? 0);
+    const levels = [...new Set(items.map((i) => num(i.event.lv)).filter((v): v is number => v !== undefined))].sort((a, b) => a - b);
+    const races = [...new Set(items.map((i) => str(i.session.header?.r)).filter((v): v is string => !!v))].sort();
+    const how = [...new Set(items.map((i) => str(i.event.how) ?? "?"))].sort();
+    return finding(`absent:${quest}`, [quest, steps.join(", "), String(items.length), fmt(Math.max(...waited)),
+      levels.join(", "), races.join(", "), how.join(", "), evRef(items.map((i) => i.event))]);
+  });
+  out.push(...table(["Quest", "Step", "Times", "Longest wait (s)", "Level", "Race", "Step ended", "Events"], absentFindings, "None."));
   out.push("### Quests the guide does not contain", "");
   const accepts = eventsOf(sessions, "quest_accept");
   const turnins = eventsOf(sessions, "quest_turnin");
@@ -476,7 +686,21 @@ export function buildReport(input: ReportInput): Report {
     out.push("");
   }
   out.push("Quest XP against the workbook: see section 5.", "");
-  out.push("### Steps that needed a manual tick or a skip", "", NO_DATA, "");
+  out.push("### Steps that needed a manual tick or a skip", "");
+  const manual = eventsOf(sessions, "step_done").filter(({ event }) => event.how === "manual");
+  const skips = eventsOf(sessions, "step_skip");
+  const tickFindings = [...groupBy([...manual, ...skips].filter(({ event }) => str(event.st)), ({ event }) => str(event.st)!)].map(
+    ([st, items]) => {
+      const ticked = items.filter((i) => i.event.k === "step_done").length;
+      const skipped = items.filter((i) => i.event.k === "step_skip");
+      const to = [...new Set(skipped.map((i) => num(i.event.to)).filter((v): v is number => v !== undefined))].sort((a, b) => a - b);
+      const reasons = [...new Set(skipped.map((i) => str(i.event.rs)).filter((v): v is string => !!v))].sort();
+      const ordered = [...items].sort((a, b) => a.event.n - b.event.n).map((i) => i.event);
+      return finding(`manualOrSkip:${st}`, [st, labelOf(st), String(ticked), String(skipped.length), to.join(", "),
+        reasons.join(", "), evRef(ordered)]);
+    },
+  );
+  out.push(...table(["Step", "Label", "Manual ticks", "Skips", "Skipped to step", "Reason", "Events"], tickFindings, "None."));
   out.push("### Player notes", "");
   const notes = eventsOf(sessions, "note");
   if (!notes.length) out.push("None.", "");
@@ -526,7 +750,54 @@ export function buildReport(input: ReportInput): Report {
     out.push("");
   }
   out.push("Planned level bands: not compared yet (no plan data in the repo).", "");
-  out.push("### Slowest steps, travel time, deaths", "", NO_DATA, "");
+  out.push("### Ten slowest steps by XP per minute", "");
+  const slow = [...groupBy(visits.filter((v) => !v.sticky && num(v.close?.s) !== undefined), (v) => v.st)].map(([st, list]) => {
+    const seconds = list.reduce((n, v) => n + num(v.close!.s)!, 0);
+    const xp = list.reduce((n, v) => n + v.xp, 0);
+    const refs = list.flatMap((v) => (v.show ? [v.show, v.close!] : [v.close!])).sort((a, b) => a.n - b.n);
+    return { st, visits: list.length, seconds, xp, perMinute: seconds > 0 ? (xp * 60) / seconds : 0, refs };
+  }).filter((r) => r.seconds >= SLOW_MIN_SECONDS)
+    .sort((a, b) => a.perMinute - b.perMinute || b.seconds - a.seconds || a.st.localeCompare(b.st))
+    .slice(0, 10);
+  if (!slow.length) out.push(visits.length ? `None with ${SLOW_MIN_SECONDS} s or more on step.` : "No step_done or step_skip events.", "");
+  else {
+    out.push("| Step | Label | Visits | Time on step | XP | XP/min | Events |", "|---|---|---|---|---|---|---|");
+    for (const r of slow) {
+      out.push(`| ${esc(r.st)} | ${esc(labelOf(r.st))} | ${r.visits} | ${fmt(round1(r.seconds))} s | ${r.xp} | ${fmt(round1(r.perMinute))} | ${evRef(r.refs)} |`);
+    }
+    out.push("");
+  }
+  out.push(`Sticky steps are left out (they overlap the current step). Time is the step's own s field (a /reload does not count logged-out time). XP is the xp events while the step was current, plus those within ${XP_LAG_SECONDS} s after it closed.`, "");
+
+  out.push("### Travel time by leg", "");
+  const travel = eventsOf(sessions, "travel");
+  const flights = [...groupBy(travel.filter(({ event }) => event.kd === "flight"),
+    ({ event }) => `${num(event.fr) ?? "?"} -> ${num(event.to) ?? "?"}`)];
+  if (!flights.length) out.push("No flights.", "");
+  else {
+    out.push("| Flight (node -> node) | Flights | Min s | Median s | Max s | Engine estimate s | Events |", "|---|---|---|---|---|---|---|");
+    for (const [leg, items] of flights) {
+      const seconds = items.map((i) => num(i.event.s)).filter((v): v is number => v !== undefined);
+      const estimates = [...new Set(items.map((i) => num(i.event.es)).filter((v): v is number => v !== undefined))].sort((a, b) => a - b);
+      const stats = seconds.length ? [Math.min(...seconds), median(seconds), Math.max(...seconds)].map((v) => fmt(round1(v))) : ["-", "-", "-"];
+      out.push(`| ${leg} | ${items.length} | ${stats.join(" | ")} | ${estimates.join(", ") || "-"} | ${evRef(items.map((i) => i.event))} |`);
+    }
+    out.push("");
+  }
+  const hearths = [...groupBy(travel.filter(({ event }) => event.kd === "hearth"), ({ event }) => str(event.to) ?? "?")];
+  if (hearths.length) {
+    out.push("| Hearth to | Hearths | Events |", "|---|---|---|");
+    for (const [to, items] of hearths) out.push(`| ${esc(to)} | ${items.length} | ${evRef(items.map((i) => i.event))} |`);
+    out.push("");
+  }
+  out.push("Hearths carry no duration. Boats, zeppelins and death runs are not recorded.", "");
+
+  out.push("### Deaths by step", "");
+  const deathFindings = [...groupBy(eventsOf(sessions, "death"), ({ event }) => str(event.st) ?? "(no step open)")].map(([st, items]) => {
+    const levels = [...new Set(items.map((i) => num(i.event.lv)).filter((v): v is number => v !== undefined))].sort((a, b) => a - b);
+    return finding(`death:${st}`, [st, labelOf(st), String(items.length), levels.join(", "), evRef(items.map((i) => i.event))]);
+  });
+  out.push(...table(["Step", "Label", "Deaths", "Level", "Events"], deathFindings, "None."));
 
   // 4. Choices -------------------------------------------------------------------------
   out.push("## 4. Choices", "", NO_DATA, "");
@@ -569,14 +840,34 @@ export function buildReport(input: ReportInput): Report {
   const findings = [...new Set(allFindings)].sort();
   out.push(`<!-- ${SUMMARY_MARK} ${JSON.stringify({ v: 1, installId, date, findings })} -->`, "");
 
-  const patch = [
+  const proposals = drifts.filter((d) => d.proposal).sort((a, b) => a.st.localeCompare(b.st));
+  const patchLines = [
     `# Proposed guide edits: ${date}, install ${installId}`,
     "",
     `Companion to \`${name}\`.`,
     "",
-    "None at this stage. Guide edits are proposed from step events (coordinate drift, quests never offered, manual ticks and skips), which the field log does not record yet. Quests missing from the guide and quest XP are listed in the report for a person to judge.",
+    "Only coordinate drift is proposed here (FIELD_LOG section 4). Quests never offered, manual ticks and skips, quests missing from the guide and quest XP are in the report for a person to judge. Each edit cites the log events that justify it; quote them in the commit message.",
     "",
-  ].join("\n");
+  ];
+  if (!proposals.length) {
+    patchLines.push(`None at this stage: no coordinate drift with enough evidence (two drifted completions as the majority, or one of ${CLEAR_MARGIN_YARDS}+ yd).`, "");
+  }
+  for (const d of proposals) {
+    const p = d.proposal!;
+    const t = d.target!;
+    const { key, index } = splitStep(d.st);
+    const distances = p.from.map((e) => `#${e.n} (${fmt(num(e.d)!)} yd at ${fmt(num(e.x)!)}, ${fmt(num(e.y)!)})`);
+    patchLines.push(
+      `## ${d.st}${d.label ? ` (label ${d.label})` : ""}`,
+      "",
+      `- Guide \`${key}\`, step ${index}.`,
+      `- Current target: \`.goto ${t.m},${fmt(t.x ?? 0)},${fmt(t.y ?? 0)}\` (step_show #${t.show.n}).`,
+      `- Proposed: \`.goto ${p.m},${fmt(p.x)},${fmt(p.y)}\`, the median of ${p.from.length} completion position(s).`,
+      `- Evidence: step_done ${distances.join(", ")}.`,
+      "",
+    );
+  }
+  const patch = patchLines.join("\n");
 
   return { name, date, markdown: out.join("\n"), patch, findings };
 }

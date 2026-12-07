@@ -4,7 +4,7 @@
 local wow = require("wow-api")
 local loader = require("support.addon_loader")
 
-local FILES = { "Modules/Core.lua", "Modules/FieldLog.lua" }
+local FILES = { "Modules/Core.lua", "Modules/EventWriter.lua", "Modules/FieldLog.lua" }
 
 -- A value the stub's issecretvalue reports as secret.
 local SECRET = setmetatable({}, { __tostring = function() return "<secret>" end })

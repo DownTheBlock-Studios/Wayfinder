@@ -2,16 +2,17 @@
 -- Purpose: the Field log (docs/FIELD_LOG.md). Writes a structured event log
 -- per character into WayfinderCharData.log (written to disk at /reload or
 -- logout) so tools/analyze-log can find bugs, wrong guide data and slow
--- routing after a test session.
---   addon.WF.Log(kind, fields)   the one writer; returns the event number, or
---                                false when the module is off (any module may
---                                call it unconditionally)
+-- routing after a test session. The log is a "ring" stream of the shared
+-- event writer (Modules/EventWriter.lua), which it shares with the Recorder.
+--   addon.WF.Log(kind, fields, at)   the one writer; returns the event
+--                                number, or false when the module is off
+--                                (any module may call it unconditionally)
 --   /wf log [status|clear|cap <n>]   /wf note <text>
--- Events produced at this stage: session, probe, error, blocked,
--- quest_accept, quest_turnin, xp, level, note. The writer already accepts the
--- later kinds (step_show, step_done, step_skip, quest_absent, travel, death,
--- train, talent, equip, opportunity, macro); nothing here produces them, and
--- death and travel are never approximated from other events.
+-- Events produced here: session, probe, error, blocked, quest_accept,
+-- quest_turnin, xp, level, note. Modules/FieldLogSteps.lua adds step_show,
+-- step_done, step_skip, quest_absent, travel and death through
+-- FieldLog.AddPart. The writer already accepts the later kinds (train,
+-- talent, equip, opportunity, macro); nothing produces them yet.
 -- Rules this file keeps (CLAUDE.md, FIELD_LOG section 2):
 --   * No combat state: no health, auras, cooldowns, threat, target or enemy
 --     data, no combat-log or chat parsing, no PLAYER_REGEN_* events.
@@ -23,24 +24,26 @@
 --   * Every value the client may mark "secret" passes the issecretvalue check
 --     (when the client has it) before anything else touches it.
 --   * Off: no frames, no events, no messages, WF.Log is a no-op. On: one
---     frame registered for exactly the events in EVENTS, plus the engine's
---     guide-loaded message.
+--     frame registered for exactly the events in EVENTS (plus those of any
+--     part), plus the engine's guide-loaded message (plus the parts' ones).
 -- Licence: CC BY-NC-SA 4.0, Wayfinder contributors
--- Date: 2026-11-17
+-- Date: 2026-11-17; writer moved to Modules/EventWriter.lua and parts added 2026-12-07
 
 local addonName, addon = ...
 
 local WF = addon.WF
 if not WF then return end
+local EventWriter = WF.EventWriter
+if not EventWriter then return end
 
 local MODULE_ID = "fieldlog"
+local LOG_KEY = "log" -- WayfinderCharData.log
 local LOG_VERSION = 1
 local DEFAULT_CAP = 20000
 local MIN_CAP, MAX_CAP = 1000, 50000
 local MAX_NOTE = 500
 local MAX_MESSAGE = 1000
 local MAX_STACK = 2000
-local MAX_STRING = 2000
 local MAX_DETAIL = 200
 local MAX_SETTING_STRING = 32
 local MAX_GUIDES_PER_SESSION = 20
@@ -49,7 +52,7 @@ local XP_COALESCE_SECONDS = 1
 -- in either order; an XP gain this close to a turn-in counts as quest XP.
 local QUEST_XP_WINDOW = 0.5
 local INCLUDE_NAME_OPTION = "fieldlogIncludeName"
-local GUIDE_LOADED_MESSAGE = "RXP_GUIDE_LOADED" -- GuideWindow.lua:2155 (queued; payload: guide)
+local GUIDE_LOADED_MESSAGE = "RXP_GUIDE_LOADED" -- GuideWindow.lua:2158 (queued; payload: guide)
 
 -- PLAYER_LOGOUT only flushes XP still waiting to be coalesced.
 local EVENTS = {
@@ -80,7 +83,8 @@ WF.FieldLog = FieldLog
 
 local frame -- event frame, created on first enable
 local active = false
-local log -- WayfinderCharData.log while active
+local stream -- the writer stream while active
+local log -- WayfinderCharData.log (stream.saved) while active
 -- One session per addon load (login or /reload): toggling the module off and
 -- on again keeps the session, its start time and its session event.
 local sessionStarted = false
@@ -97,9 +101,22 @@ local blockedIndex = {} -- event .. "\0" .. function -> its logged event
 local blockedEntries = 0
 local MAX_BLOCKED_INDEX = 200
 local guideCallback -- the function registered for GUIDE_LOADED_MESSAGE
+local parts = {} -- producers added with FieldLog.AddPart, in order
 
 -- ---------------------------------------------------------------------------
--- Helpers (the same secret-safe pattern as Modules/SelfTest.lua)
+-- Helpers: the shared writer's secret-safe helpers (Modules/EventWriter.lua)
+
+local isSecret = EventWriter.IsSecret
+local call = EventWriter.Call
+local clean = EventWriter.Clean
+local number = EventWriter.Number
+local first = EventWriter.First
+local now = EventWriter.Now
+local level = EventWriter.Level
+
+--- text cut to at most limit bytes without splitting a UTF-8 character.
+FieldLog.TrimUtf8 = EventWriter.TrimUtf8
+local trimUtf8 = FieldLog.TrimUtf8
 
 local function resolve(path)
     local value = _G
@@ -110,82 +127,6 @@ local function resolve(path)
     return value
 end
 
--- True only when the client says the value is secret. Never reads the value.
-local function isSecret(value)
-    local check = resolve("issecretvalue")
-    if type(check) ~= "function" then return false end
-    local ok, secret = pcall(check, value)
-    return ok and secret == true
-end
-
-local function call(path, ...)
-    local fn = resolve(path)
-    if type(fn) ~= "function" then return false, "missing" end
-    return pcall(fn, ...)
-end
-
---- text cut to at most limit bytes without splitting a UTF-8 character.
-function FieldLog.TrimUtf8(text, limit)
-    if #text <= limit then return text end
-    text = text:sub(1, limit)
-    local lead = text:find("[\192-\255][\128-\191]*$")
-    if lead then
-        local byte = text:byte(lead)
-        local size = byte >= 240 and 4 or byte >= 224 and 3 or 2
-        if #text - lead + 1 < size then text = text:sub(1, lead - 1) end
-    end
-    return text
-end
-
-local trimUtf8 = FieldLog.TrimUtf8
-
--- A plain copy of value: "secret", a capped string, a finite number, a
--- boolean, or a table of those (two levels deep). Anything else is nil.
-local function clean(value, depth)
-    if isSecret(value) then return "secret" end
-    local kind = type(value)
-    if kind == "string" then
-        return trimUtf8(value, MAX_STRING)
-    elseif kind == "number" then
-        if value ~= value or value == math.huge or value == -math.huge then return tostring(value) end
-        return value
-    elseif kind == "boolean" then
-        return value
-    elseif kind == "table" and (depth or 0) < 2 then
-        local out = {}
-        for key, entry in pairs(value) do
-            if not isSecret(key) and (type(key) == "string" or type(key) == "number") then
-                out[key] = clean(entry, (depth or 0) + 1)
-            end
-        end
-        return out
-    end
-    return nil
-end
-
--- A readable number, or nil (secret and non-numbers give nil).
-local function number(value)
-    if isSecret(value) or type(value) ~= "number" or value ~= value then return nil end
-    return value
-end
-
--- First return of a global function as a plain scalar, or nil.
-local function first(path, ...)
-    local ok, value = call(path, ...)
-    if not ok then return nil end
-    value = clean(value)
-    if type(value) == "table" then return nil end
-    return value
-end
-
-local function now()
-    return type(GetTime) == "function" and GetTime() or 0
-end
-
-local function round1(value)
-    return math.floor(value * 10 + 0.5) / 10
-end
-
 local function dateString()
     local fn = resolve("date")
     if type(fn) ~= "function" then return nil end
@@ -193,46 +134,10 @@ local function dateString()
     return ok and type(text) == "string" and text or nil
 end
 
-local function level()
-    return number(first("UnitLevel", "player"))
-end
-
--- UiMapID and zone-map coordinates (percent, 0-100, the space guide .goto
--- coordinates use), rounded to 0.1. Source: HereBeDragons-2.0
--- GetPlayerZonePosition, the library the engine's own player position comes
--- from (map.lua:5, 123). Without it, only the UiMapID from
--- C_Map.GetBestMapForUnit is recorded and x/y are omitted.
-local function position()
-    local libStub = resolve("LibStub")
-    local hbd
-    if libStub ~= nil then
-        local ok, lib = pcall(libStub, "HereBeDragons-2.0", true)
-        if ok and type(lib) == "table" then hbd = lib end
-    end
-    if hbd and type(hbd.GetPlayerZonePosition) == "function" then
-        local ok, x, y, mapId = pcall(hbd.GetPlayerZonePosition, hbd)
-        x, y, mapId = ok and number(x), ok and number(y), ok and number(mapId)
-        if mapId then
-            if x and y then return mapId, round1(x * 100), round1(y * 100) end
-            return mapId
-        end
-    end
-    return number(first("C_Map.GetBestMapForUnit", "player"))
-end
-
 -- ---------------------------------------------------------------------------
--- Saved data: WayfinderCharData.log, an indexed ring buffer.
+-- Saved data: WayfinderCharData.log, a "ring" stream of the shared writer:
 --   { v, id, sessions, cap, events, head, count, dropped, seq }
--- events[head] is the oldest event; the next one goes to
--- ((head - 1 + count) % cap) + 1. While count < cap, head is 1, so events is
--- always a gap-free array of count entries.
-
-local function clampCap(value)
-    value = math.floor(tonumber(value) or DEFAULT_CAP)
-    if value < MIN_CAP then return MIN_CAP end
-    if value > MAX_CAP then return MAX_CAP end
-    return value
-end
+-- (id and sessions are this module's own fields).
 
 --- The per-install random ID (account-wide WayfinderData.installId),
 --- created on first use.
@@ -253,124 +158,38 @@ function FieldLog.InstallId()
         local profOk, ms = pcall(profile)
         if profOk then mix = mix + math.floor(tonumber(ms) or 0) % 1000003 end
     end
-    local parts = {}
+    local values = {}
     for i = 1, 3 do
         local value = (math.random(0, 65535) + math.floor(mix / (65536 ^ (i - 1)))) % 65536
-        parts[i] = ("%04x"):format(value)
+        values[i] = ("%04x"):format(value)
     end
-    db.installId = table.concat(parts)
+    db.installId = table.concat(values)
     return db.installId
 end
 
-local function newLog(id, cap)
-    return { v = LOG_VERSION, id = id, sessions = 0, cap = cap or DEFAULT_CAP, events = {}, head = 1, count = 0,
-        dropped = 0, seq = 0 }
-end
-
-local function isWhole(value, low, high)
-    return type(value) == "number" and value == math.floor(value) and value >= low and value <= high
-end
-
-local function isValidRing(saved)
-    local cap, count, head, events = saved.cap, saved.count, saved.head, saved.events
-    if not (isWhole(cap, MIN_CAP, MAX_CAP) and isWhole(count, 0, cap) and isWhole(head, 1, cap)) then return false end
-    if count < cap and head ~= 1 then return false end
-    for i = 1, count do
-        if type(events[i]) ~= "table" then return false end
-    end
-    return events[count + 1] == nil
-end
-
 --- The events of a log in order, oldest first.
-function FieldLog.Linearize(saved)
-    local out = {}
-    if type(saved) ~= "table" or type(saved.events) ~= "table" then return out end
-    if isValidRing(saved) then
-        for i = 0, saved.count - 1 do
-            out[#out + 1] = saved.events[((saved.head - 1 + i) % saved.cap) + 1]
-        end
-        return out
-    end
-    -- Damaged ring: keep every event that has a sequence number, in order.
-    for _, event in pairs(saved.events) do
-        if type(event) == "table" and type(event.n) == "number" then out[#out + 1] = event end
-    end
-    table.sort(out, function(a, b) return a.n < b.n end)
-    return out
-end
+FieldLog.Linearize = EventWriter.Linearize
 
--- Rebuild saved from an ordered list with a new cap (oldest dropped first).
-local function rebuild(saved, list, cap)
-    local start = math.max(1, #list - cap + 1)
-    local events = {}
-    for i = start, #list do events[#events + 1] = list[i] end
-    saved.dropped = (tonumber(saved.dropped) or 0) + (start - 1)
-    saved.events, saved.head, saved.count, saved.cap = events, 1, #events, cap
-end
-
-local function ensureLog()
-    local charDb = WF.charDb
-    if type(charDb) ~= "table" then return nil end
-    local id = FieldLog.InstallId()
-    local saved = charDb.log
-    if type(saved) ~= "table" or saved.v ~= LOG_VERSION or type(saved.events) ~= "table" then
-        if type(saved) == "table" then
-            WF.Print(("field log: the saved log (format %s) cannot be read by this version and was discarded.")
-                :format(tostring(saved.v)))
-        end
-        saved = newLog(id)
-        charDb.log = saved
-    elseif not isValidRing(saved) then
-        local list = FieldLog.Linearize(saved)
-        local entries = 0
-        for _ in pairs(saved.events) do entries = entries + 1 end
-        -- Entries that are not events are lost in the repair: count them.
-        saved.dropped = (tonumber(saved.dropped) or 0) + (entries - #list)
-        rebuild(saved, list, clampCap(saved.cap))
-    end
-    saved.id = id
+-- Open (create or repair) the saved log through the shared writer.
+local function openLog()
+    local opened = EventWriter.Open(LOG_KEY, { version = LOG_VERSION, label = "field log", policy = "ring",
+        defaultCap = DEFAULT_CAP, minCap = MIN_CAP, maxCap = MAX_CAP })
+    if not opened then return nil end
+    local saved = opened.saved
+    saved.id = FieldLog.InstallId()
     saved.sessions = tonumber(saved.sessions) or 0
-    saved.dropped = tonumber(saved.dropped) or 0
-    saved.seq = tonumber(saved.seq) or 0
-    -- Never reuse a sequence number, even if seq was lost or damaged.
-    local newest = saved.count > 0 and saved.events[((saved.head - 2 + saved.count) % saved.cap) + 1]
-    if type(newest) == "table" and type(newest.n) == "number" and newest.n > saved.seq then saved.seq = newest.n end
-    return saved
-end
-
-local function push(event)
-    local cap = log.cap
-    if log.count < cap then
-        log.events[((log.head - 1 + log.count) % cap) + 1] = event
-        log.count = log.count + 1
-    else
-        log.events[log.head] = event
-        log.head = log.head % cap + 1
-        log.dropped = log.dropped + 1
-    end
+    return opened
 end
 
 --- Write one event. fields: short keys, plain values (copied). Every event
 --- also gets n (sequence number), k (kind), t (seconds since session start,
---- 0.1 resolution), lv (level), m (UiMapID), x, y (zone-map percent, 0.1)
---- unless fields already set them. Returns the event number and the stored
---- event, or false when the module is off or the kind is unknown.
-function WF.Log(kind, fields)
-    if not active or not log or not KINDS[kind] then return false end
-    local event = {}
-    if type(fields) == "table" then
-        for key, value in pairs(fields) do
-            if type(key) == "string" then event[key] = clean(value) end
-        end
-    end
-    log.seq = log.seq + 1
-    event.n = log.seq
-    event.k = kind
-    event.t = round1(now() - sessionStart)
-    if event.lv == nil then event.lv = level() end
-    if event.m == nil and event.x == nil then event.m, event.x, event.y = position() end
-    push(event)
-    return event.n, event
+--- 0.1 resolution; at, a GetTime() value, dates an event written after the
+--- fact), lv (level), m (UiMapID), x, y (zone-map percent, 0.1) unless
+--- fields already set lv, or m or x. Returns the event number and the
+--- stored event, or false when the module is off or the kind is unknown.
+function WF.Log(kind, fields, at)
+    if not active or not stream or not KINDS[kind] then return false end
+    return stream:Write(kind, fields, at)
 end
 
 -- ---------------------------------------------------------------------------
@@ -445,7 +264,7 @@ end
 -- Core's "option" notification: turning the name option off scrubs the log.
 local function onOption(key, value)
     if key == INCLUDE_NAME_OPTION and not value then
-        FieldLog.ScrubNames(log or (type(WF.charDb) == "table" and WF.charDb.log))
+        FieldLog.ScrubNames(log or (type(WF.charDb) == "table" and WF.charDb[LOG_KEY]))
     end
 end
 
@@ -493,14 +312,8 @@ end
 --- Kind and ID from a unit GUID: "c" and the creature ID for Creature- and
 --- Vehicle- GUIDs, "o" and the object ID for GameObject- GUIDs, nil for
 --- anything else (players, pets, secret values). Server and spawn segments
---- are never kept.
-function FieldLog.ParseGiver(guid)
-    if isSecret(guid) or type(guid) ~= "string" then return nil end
-    local unitType, id = guid:match("^(%a+)%-[^%-]*%-[^%-]*%-[^%-]*%-[^%-]*%-(%d+)%-[^%-]*$")
-    if unitType == "Creature" or unitType == "Vehicle" then return "c", tonumber(id) end
-    if unitType == "GameObject" then return "o", tonumber(id) end
-    return nil
-end
+--- are never kept. (The shared writer's parser.)
+FieldLog.ParseGiver = EventWriter.ParseGuid
 
 -- Quest-giving frames the engine itself checks (RXPGuides.lua:1079-1090).
 -- The "npc" unit is only trusted as the giver while one of them is shown:
@@ -719,14 +532,11 @@ end
 -- ---------------------------------------------------------------------------
 -- Errors, blocked actions, self-test
 
--- True while event is still in the ring (an indexed event that was evicted,
+-- True while event is still in the log (an indexed event that was evicted,
 -- or removed by /wf log clear, must not be updated in place: the update
 -- would be lost).
 local function inRing(event)
-    if not log or log.count == 0 or type(event) ~= "table" then return false end
-    local oldest = log.events[log.head]
-    return type(oldest) == "table" and type(oldest.n) == "number" and type(event.n) == "number"
-        and event.n >= oldest.n and event.n <= log.seq
+    return stream ~= nil and stream:Contains(event)
 end
 
 local function logError(record)
@@ -812,7 +622,7 @@ local function slashNote(rest)
 end
 
 local function printStatus()
-    local events = FieldLog.Linearize(log)
+    local events = stream:Events()
     WF.Print(("field log: %d of %d events, %d dropped, %d sessions, install id %s"):format(
         log.count, log.cap, log.dropped, log.sessions, tostring(log.id)))
     local oldest, newest = events[1], events[#events]
@@ -829,7 +639,7 @@ local function slashLog(rest)
     if word == "" or word == "status" then
         printStatus()
     elseif word == "clear" then
-        log.events, log.head, log.count, log.dropped = {}, 1, 0, 0
+        stream:Clear()
         loggedErrors, blockedIndex, blockedEntries = {}, {}, 0
         logSession(false)
         WF.Print("field log cleared. /reload to write the change to disk.")
@@ -839,13 +649,55 @@ local function slashLog(rest)
             WF.Print(("usage: /wf log cap <%d-%d> (now %d)"):format(MIN_CAP, MAX_CAP, log.cap))
             return
         end
-        local cap = clampCap(requested)
-        local before = log.count
-        rebuild(log, FieldLog.Linearize(log), cap)
+        local cap, kept, removed = stream:SetCap(requested)
         WF.Print(("field log cap is %d%s; %d events kept, %d dropped."):format(cap,
-            cap ~= requested and " (limits " .. MIN_CAP .. "-" .. MAX_CAP .. ")" or "", log.count, before - log.count))
+            cap ~= requested and " (limits " .. MIN_CAP .. "-" .. MAX_CAP .. ")" or "", kept, removed))
     else
         WF.Print("usage: /wf log [status|clear|cap <n>]")
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Parts: producers in other files that live and die with this module
+
+--- Add a producer that is on exactly while the field log is on, sharing its
+--- frame. part = {
+---   events = { "EVENT", ... },      client events (dispatched after ours)
+---   messages = { "MESSAGE", ... },  engine AceEvent messages
+---   OnEnable(), OnDisable(),        after the log opens / before it closes
+---   OnEvent(event, ...), OnMessage(message, ...) }
+--- Every entry point runs guarded under this module's ID.
+function FieldLog.AddPart(part)
+    assert(type(part) == "table", "FieldLog.AddPart: part must be a table")
+    for _, existing in ipairs(parts) do
+        if existing == part then return end
+    end
+    parts[#parts + 1] = part
+    part.wfEventSet = {}
+    for _, event in ipairs(part.events or {}) do part.wfEventSet[event] = true end
+    if active then
+        if frame then
+            for _, event in ipairs(part.events or {}) do frame:RegisterEvent(event) end
+        end
+        FieldLog.EnablePart(part)
+    end
+end
+
+-- Register a part's messages and run its OnEnable.
+function FieldLog.EnablePart(part)
+    if type(addon.RegisterMessage) == "function" and part.messages then
+        part.wfCallback = part.wfCallback or WF:Guard(MODULE_ID, function(message, ...)
+            if active and type(part.OnMessage) == "function" then part.OnMessage(message, ...) end
+        end)
+        for _, message in ipairs(part.messages) do addon:RegisterMessage(message, part.wfCallback) end
+    end
+    if type(part.OnEnable) == "function" then WF:Call(MODULE_ID, part.OnEnable) end
+end
+
+local function disablePart(part)
+    if type(part.OnDisable) == "function" then WF:Call(MODULE_ID, part.OnDisable) end
+    if part.wfCallback and part.messages and type(addon.UnregisterMessage) == "function" then
+        for _, message in ipairs(part.messages) do addon:UnregisterMessage(message, part.wfCallback) end
     end
 end
 
@@ -866,6 +718,11 @@ local function onEvent(_, event, ...)
     elseif event == "PLAYER_LOGOUT" then
         releaseAll()
     end
+    for _, part in ipairs(parts) do
+        if part.wfEventSet[event] and type(part.OnEvent) == "function" then
+            WF:Call(MODULE_ID, part.OnEvent, event, ...)
+        end
+    end
 end
 
 --- The live log table (nil while off). For specs and /wf commands.
@@ -873,14 +730,19 @@ function FieldLog.GetLog()
     return log
 end
 
+--- The live writer stream (nil while off).
+function FieldLog.GetStream()
+    return stream
+end
+
 FieldLog.EVENTS = EVENTS
 FieldLog.KINDS = KINDS
 
 WF:RegisterModule(MODULE_ID, {
     title = "Field log",
-    desc = "Keeps a log of this character's play (quests, XP, levels, errors, your /wf note lines) in the saved "
-        .. "variables so the developers can find wrong guide data and slow routes. Nothing leaves your computer; "
-        .. "no chat and no other players' names are recorded. /wf log shows its size.",
+    desc = "Keeps a log of this character's play (quests, XP, levels, guide steps, travel, deaths, errors, your "
+        .. "/wf note lines) in the saved variables so the developers can find wrong guide data and slow routes. "
+        .. "Nothing leaves your computer; no chat and no other players' names are recorded. /wf log shows its size.",
     default = false,
     devDefault = true,
     options = {
@@ -893,19 +755,22 @@ WF:RegisterModule(MODULE_ID, {
         },
     },
     OnEnable = function()
-        log = ensureLog()
-        if not log then error("field log: saved variables are not loaded", 0) end
+        stream = openLog()
+        if not stream then error("field log: saved variables are not loaded", 0) end
+        log = stream.saved
         generation = generation + 1
         active = true
         pending, xp, turnIns, held = {}, {}, {}, {}
         guideSet, guideSetFor = nil, nil
         -- The name option may have been turned off while this module was off.
         if not WF:GetOption(INCLUDE_NAME_OPTION) then FieldLog.ScrubNames(log) end
-        if not sessionStarted then
+        local newSession = not sessionStarted
+        if newSession then
             sessionStarted = true
             sessionStart = now()
-            logSession(true)
         end
+        stream.origin = sessionStart -- t counts from the session start
+        if newSession then logSession(true) end
         sampleXp(true)
         drainErrors()
         WF:On("error", logError)
@@ -914,14 +779,19 @@ WF:RegisterModule(MODULE_ID, {
         if not frame then frame = CreateFrame("Frame") end
         frame:SetScript("OnEvent", WF:Guard(MODULE_ID, onEvent))
         for _, event in ipairs(EVENTS) do frame:RegisterEvent(event) end
+        for _, part in ipairs(parts) do
+            for _, event in ipairs(part.events or {}) do frame:RegisterEvent(event) end
+        end
         if type(addon.RegisterMessage) == "function" then
             -- The engine's wrapper calls fn(message, ...) and needs a function
             -- (RXPGuides.lua:65-77); removing it later names this callback.
             guideCallback = guideCallback or WF:Guard(MODULE_ID, onGuideLoaded)
             addon:RegisterMessage(GUIDE_LOADED_MESSAGE, guideCallback)
         end
+        for _, part in ipairs(parts) do FieldLog.EnablePart(part) end
     end,
     OnDisable = function()
+        for i = #parts, 1, -1 do disablePart(parts[i]) end
         if active and log then releaseAll() end
         active = false
         generation = generation + 1
@@ -936,7 +806,7 @@ WF:RegisterModule(MODULE_ID, {
         if guideCallback and type(addon.UnregisterMessage) == "function" then
             addon:UnregisterMessage(GUIDE_LOADED_MESSAGE, guideCallback)
         end
-        log = nil
+        stream, log = nil, nil
     end,
     slash = {
         log = slashLog,

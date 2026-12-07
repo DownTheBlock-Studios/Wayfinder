@@ -13,6 +13,7 @@ import {
   questRows,
   readSummary,
   splitSessions,
+  walkSteps,
   type LogEvent,
   type Obj,
 } from "./analyze.ts";
@@ -218,4 +219,156 @@ test("parseArgs", () => {
   const args = parseArgs(["a.lua", "b.lua", "--out", "x"]);
   assert.ok(typeof args !== "string");
   assert.deepEqual(args.files, ["a.lua", "b.lua"]);
+});
+
+// Step events (Modules/FieldLogSteps.lua). The step id is "<guide key>#<index>";
+// guide keys contain pipes, which tables escape.
+const K = "Test|Sub|1-10 Test";
+const E = K.split("|").join("\\|");
+const STEPS: LogEvent[] = [
+  session(1, 1, "2026-11-20 20:00:00", 5),
+  { n: 2, k: "step_show", t: 0, lv: 5, st: `${K}#1`, sid: 5001, lb: "start", kd: "accept", q: 99001, gm: 9001, gx: 40, gy: 50, gn: 1 },
+  { n: 3, k: "step_done", t: 100, lv: 5, st: `${K}#1`, s: 100, d: 40, how: "auto", m: 9001, x: 42, y: 51 },
+  { n: 4, k: "xp", t: 101, lv: 5, a: 300, src: "quest" },
+  { n: 5, k: "step_show", t: 101, lv: 5, st: `${K}#2`, kd: "complete", gm: 9001, gx: 10, gy: 10, gn: 2 },
+  { n: 6, k: "xp", t: 150, lv: 5, a: 60, src: "other" },
+  { n: 7, k: "death", t: 160, lv: 5, st: `${K}#2` },
+  { n: 8, k: "error", t: 170, lv: 5, msg: "boom", mod: "fieldlog", c: 1 },
+  { n: 9, k: "step_skip", t: 300, lv: 5, st: `${K}#2`, s: 199, to: 4 },
+  { n: 10, k: "quest_absent", t: 300, lv: 5, st: `${K}#2`, q: 99002, s: 199, how: "skip" },
+  { n: 11, k: "travel", t: 400, lv: 5, kd: "flight", fr: 11, to: 22, s: 95, es: 90 },
+  { n: 12, k: "travel", t: 500, lv: 5, kd: "hearth", to: "Test Inn", st: `${K}#4` },
+  session(13, 2, "2026-11-21 20:00:00", 6),
+  { n: 14, k: "step_show", t: 5, lv: 6, st: `${K}#1`, lb: "start", gm: 9001, gx: 40, gy: 50, gn: 1 },
+  { n: 15, k: "step_done", t: 90, lv: 6, st: `${K}#1`, s: 85, d: 38, how: "manual", m: 9001, x: 43, y: 52 },
+  { n: 16, k: "step_done", t: 200, lv: 6, st: `${K}#7`, s: 30, d: 200, how: "auto", m: 9001, x: 1, y: 1 },
+  { n: 17, k: "travel", t: 300, lv: 6, kd: "flight", fr: 11, to: 22, s: 105, es: 90 },
+];
+
+test("steps: coordinate drift with a median proposal, and the patch cites its events", () => {
+  const report = buildReport({ installId: ID, logs: charLog(ring(STEPS)) });
+  const md = report.markdown;
+  assert.ok(md.includes(`| ${E}#1 | start | 9001 40, 50 | 2 | 2 | 39 | 9001 42.5, 51.5 | #3 #15 |`), "drift row");
+  assert.ok(md.includes(`| ${E}#7 |  | ? | 1 | 1 | 200 | - (no step_show with a goto target) | #16 |`), "no target");
+  assert.ok(report.patch.includes(`## ${K}#1 (label start)`));
+  assert.ok(report.patch.includes("- Current target: `.goto 9001,40,50` (step_show #14)."));
+  assert.ok(report.patch.includes("- Proposed: `.goto 9001,42.5,51.5`, the median of 2 completion position(s)."));
+  assert.ok(report.patch.includes("- Evidence: step_done #3 (40 yd at 42, 51), #15 (38 yd at 43, 52)."));
+  assert.ok(!report.patch.includes(`${K}#7`), "no edit without a target");
+  assert.ok(!report.patch.includes("None at this stage"));
+});
+
+test("steps: drift needs two samples as the majority, or a clear margin", () => {
+  const show: LogEvent = { n: 2, k: "step_show", t: 0, st: `${K}#1`, gm: 9001, gx: 40, gy: 50, gn: 1 };
+  const done = (n: number, d: number): LogEvent => ({ n, k: "step_done", t: n, st: `${K}#1`, s: 10, d, m: 9001, x: 45, y: 55 });
+  const patchOf = (events: LogEvent[]) => buildReport({ installId: ID, logs: charLog(ring([session(1, 1, "2026-11-20 20:00:00", 5), ...events])) }).patch;
+  assert.ok(patchOf([show, done(3, 40)]).includes("None at this stage"), "one sample under the margin");
+  assert.ok(patchOf([show, done(3, 80)]).includes("`.goto 9001,45,55`"), "one sample with a clear margin");
+  assert.ok(patchOf([show, done(3, 40), done(4, 40), done(5, 5), done(6, 5)]).includes("None at this stage"), "not the majority");
+  assert.ok(patchOf([show, done(3, 40), done(4, 40), done(5, 5)]).includes("`.goto 9001,45,55`"), "the majority");
+  const twoTargets = { ...show, gn: 2 };
+  assert.ok(patchOf([twoTargets, done(3, 80)]).includes("None at this stage"), "ambiguous target");
+  const otherMap = (n: number): LogEvent => ({ ...done(n, 80), m: 9002 });
+  assert.ok(patchOf([show, otherMap(3)]).includes("None at this stage"), "completed on another map");
+});
+
+test("steps: quests never offered, manual ticks and skips", () => {
+  const md = buildReport({ installId: ID, logs: charLog(ring(STEPS)) }).markdown;
+  assert.ok(md.includes(`| 99002 | ${E}#2 | 1 | 199 | 5 | Troll | skip | #10 |`), "quest_absent row");
+  assert.ok(md.includes(`| ${E}#1 | start | 1 | 0 |  |  | #15 |`), "manual tick row");
+  assert.ok(md.includes(`| ${E}#2 |  | 0 | 1 | 4 |  | #9 |`), "skip row");
+});
+
+test("steps: slowest steps, travel by leg, deaths by step and the step of each error", () => {
+  const report = buildReport({ installId: ID, logs: charLog(ring(STEPS)) });
+  const md = report.markdown;
+  const slow = md.slice(md.indexOf("### Ten slowest steps"), md.indexOf("### Travel time by leg"));
+  // Step 2: 60 XP in 199 s. Step 1: 300 XP (turn-in XP 1 s after it closed) in 100 + 85 s. Step 7: under 60 s.
+  assert.ok(slow.indexOf(`| ${E}#2 |  | 1 | 199 s | 60 | 18.1 | #5 #9 |`) >= 0, "step 2");
+  assert.ok(slow.indexOf(`| ${E}#1 | start | 2 | 185 s | 300 | 97.3 | #2 #3 #14 #15 |`) > slow.indexOf(`${E}#2`), "step 1 after");
+  assert.ok(!slow.includes(`${E}#7`));
+  assert.ok(md.includes("| 11 -> 22 | 2 | 95 | 100 | 105 | 90 | #11 #17 |"));
+  assert.ok(md.includes("| Test Inn | 1 | #12 |"));
+  assert.ok(md.includes(`| ${E}#2 |  | 1 | 5 | #7 |`), "death row");
+  assert.ok(md.includes(`| fieldlog | boom | 1 | s1 t=170s | s1 t=170s | #8 | ${E}#2 |`), "error step");
+  assert.deepEqual(report.findings, [`absent:99002`, `death:${K}#2`, `drift:${K}#1`, `drift:${K}#7`, "error:fieldlog:boom",
+    `manualOrSkip:${K}#1`, `manualOrSkip:${K}#2`]);
+});
+
+test("steps: the step of an error is looked up in its own log (event numbers restart per log)", () => {
+  const logOf = (st: string | undefined, msg: string, source: string) => charLog(ring([
+    session(1, 1, "2026-11-20 20:00:00", 5),
+    st ? { n: 2, k: "step_show", t: 0, lv: 5, st } : { n: 2, k: "note", t: 0, lv: 5, tx: "x" },
+    { n: 3, k: "error", t: 10, lv: 5, msg, mod: "fieldlog", c: 1 },
+  ]), source);
+  const logs = [...logOf(`${K}#1`, "alpha", "a.lua"), ...logOf(`${K}#9`, "beta", "b.lua"), ...logOf(undefined, "gamma", "c.lua")];
+  const md = buildReport({ installId: ID, logs }).markdown;
+  assert.ok(md.includes(`| fieldlog | alpha | 1 | s1 t=10s | s1 t=10s | #3 | ${E}#1 |`), "log a keeps its own step");
+  assert.ok(md.includes(`| fieldlog | beta | 1 | s1 t=10s | s1 t=10s | #3 | ${E}#9 |`), "log b keeps its own step");
+  assert.ok(md.includes("| fieldlog | gamma | 1 | s1 t=10s | s1 t=10s | #3 |  |"), "log c had no step open");
+});
+
+test("steps: an open step is closed at a session boundary unless the next session resumes it", () => {
+  const show: LogEvent = { n: 2, k: "step_show", t: 0, lv: 5, st: `${K}#3` };
+  const walk = (events: LogEvent[]) => walkSteps(splitSessions(events));
+  // Not resumed: the error, death and XP of the next session belong to no step.
+  const stale = walk([
+    session(1, 1, "2026-11-20 20:00:00", 5), show,
+    session(3, 2, "2026-11-21 20:00:00", 5),
+    { n: 4, k: "error", t: 1, lv: 5, msg: "boom", mod: "fieldlog", c: 1 },
+    { n: 5, k: "death", t: 2, lv: 5 },
+    { n: 6, k: "xp", t: 3, lv: 5, a: 100, src: "other" },
+    { n: 7, k: "step_show", t: 4, lv: 5, st: `${K}#4` },
+    { n: 8, k: "step_done", t: 50, lv: 5, st: `${K}#4`, s: 46 },
+  ]);
+  assert.equal(stale.activeAt.get(4), undefined);
+  assert.equal(stale.activeAt.get(5), undefined);
+  assert.deepEqual(stale.visits.map((v) => [v.st, v.xp]), [[`${K}#4`, 0]]);
+  // Resumed (the close carries rl): the visit goes on across the /reload.
+  const resumed = walk([
+    session(1, 1, "2026-11-20 20:00:00", 5), show,
+    session(3, 2, "2026-11-21 20:00:00", 5),
+    { n: 4, k: "error", t: 1, lv: 5, msg: "boom", mod: "fieldlog", c: 1 },
+    { n: 5, k: "xp", t: 3, lv: 5, a: 100, src: "other" },
+    { n: 6, k: "step_done", t: 20, lv: 5, st: `${K}#3`, s: 80, rl: true },
+  ]);
+  assert.equal(resumed.activeAt.get(4), `${K}#3`);
+  assert.equal(resumed.visits.length, 1);
+  assert.deepEqual([resumed.visits[0]!.show?.n, resumed.visits[0]!.close?.n, resumed.visits[0]!.xp], [2, 6, 100]);
+});
+
+test("steps: a guide switch closes every open step of the old guide", () => {
+  const O = "Test|Sub|10-20 Other";
+  const walk = (events: LogEvent[]) => walkSteps(splitSessions([session(1, 1, "2026-11-20 20:00:00", 5), ...events]));
+  const oldSteps: LogEvent[] = [
+    { n: 2, k: "step_show", t: 0, lv: 5, st: `${K}#1` },
+    { n: 3, k: "step_show", t: 1, lv: 5, st: `${K}#2`, sk: true },
+  ];
+  // A step_show of another guide.
+  const shown = walk([...oldSteps,
+    { n: 4, k: "step_show", t: 5, lv: 5, st: `${O}#1` },
+    { n: 5, k: "step_done", t: 9, lv: 5, st: `${O}#1`, s: 4 },
+    { n: 6, k: "error", t: 10, lv: 5, msg: "boom", mod: "fieldlog", c: 1 },
+  ]);
+  assert.equal(shown.activeAt.get(6), undefined);
+  // A step_skip for the guide change, before any step of the new guide...
+  const skipped = walk([...oldSteps,
+    { n: 4, k: "step_skip", t: 5, lv: 5, st: `${K}#1`, s: 5, rs: "guide" },
+    { n: 5, k: "error", t: 10, lv: 5, msg: "boom", mod: "fieldlog", c: 1 },
+  ]);
+  assert.equal(skipped.activeAt.get(5), undefined);
+  // ...or after the new guide's first step, which stays open.
+  const late = walk([...oldSteps,
+    { n: 4, k: "step_show", t: 5, lv: 5, st: `${O}#1` },
+    { n: 5, k: "step_skip", t: 8, lv: 5, st: `${K}#1`, s: 8, rs: "guide" },
+    { n: 6, k: "error", t: 10, lv: 5, msg: "boom", mod: "fieldlog", c: 1 },
+  ]);
+  assert.equal(late.activeAt.get(6), `${O}#1`);
+});
+
+test("steps: the same log gives the same report", () => {
+  const a = buildReport({ installId: ID, logs: charLog(ring(STEPS)) });
+  const b = buildReport({ installId: ID, logs: charLog(ring(STEPS.map((e) => ({ ...e })))) });
+  assert.equal(a.markdown, b.markdown);
+  assert.equal(a.patch, b.patch);
 });
