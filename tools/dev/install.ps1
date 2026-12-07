@@ -112,6 +112,27 @@ foreach ($f in $files) {
     }
 }
 
+# Refuse a junction or symlink at the target: a recursive delete could reach the folder it points to.
+$targetItem = Get-Item -LiteralPath $Target -Force -ErrorAction SilentlyContinue
+if ($targetItem -and ($targetItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+    Fail "Refusing to replace '$Target': it is a junction or symbolic link. Remove the link yourself, then rerun." 3
+}
+
+# Same for anything inside it: PowerShell 5.1's Remove-Item -Recurse can follow a nested junction. Walk the
+# tree with .NET (an explicit stack; a reparse point is reported and never descended into) before deleting.
+if ($targetItem -and $targetItem.PSIsContainer) {
+    $pending = New-Object System.Collections.Stack
+    $pending.Push([System.IO.DirectoryInfo]$targetItem.FullName)
+    while ($pending.Count -gt 0) {
+        foreach ($entry in $pending.Pop().GetFileSystemInfos()) {
+            if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                Fail "Refusing to delete '$Target': '$($entry.FullName)' is a junction or symbolic link. Remove the link yourself, then rerun." 3
+            }
+            if ($entry -is [System.IO.DirectoryInfo]) { $pending.Push($entry) }
+        }
+    }
+}
+
 if (Test-Path -LiteralPath $Target) {
     Write-Host "Removing old $Target"
     Remove-Item -LiteralPath $Target -Recurse -Force -Confirm:$false

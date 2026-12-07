@@ -17,16 +17,16 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Check out
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # The client runs Lua 5.1; the compile spec asserts PUC-Rio 5.1.
       - name: Install Lua 5.1.5
-        uses: leafo/gh-actions-lua@v13
+        uses: leafo/gh-actions-lua@32909a2dea0a48c433aec79e7fcd31b4cd55800f # v13
         with:
           luaVersion: "5.1.5"
 
       - name: Install LuaRocks
-        uses: leafo/gh-actions-luarocks@v6
+        uses: leafo/gh-actions-luarocks@1c4a92caecc8f6850f673cbadfd57b3e555417ce # v6
 
       # Same versions as tools/dev/setup-lua.ps1, so local and CI agree.
       # (luarocks install takes one rock per call.)
@@ -55,7 +55,7 @@ jobs:
       # Syntax-check the addon as shipped: tools/build-addon renames identifiers
       # in a copy (dist/Wayfinder), so compile that copy under real Lua 5.1.
       - name: Set up Node 24
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           cache: npm
@@ -76,12 +76,12 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Check out (full history, for the origin check)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
       - name: Set up Node 24
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           cache: npm
