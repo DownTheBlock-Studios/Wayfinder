@@ -84,7 +84,8 @@ export interface Analysis {
   commandDefs: CommandDef[];
 }
 
-export function analyze(root: string): Analysis {
+/** The vocabulary guide text is checked against, read from the engine source Wayfinder.toc loads (also used by tools/compile-recording's tests). */
+export function buildVocab(root: string): { vocab: Vocab; commandDefs: CommandDef[]; lua: string[]; read: (p: string) => string } {
   const cfg = loadConfig();
   const r = loadOrder(cfg.gameType, { root, addon: cfg.addon });
   if (!r.toc) throw new Error(`${cfg.output} not found; run "npm run build:toc"`);
@@ -116,7 +117,11 @@ export function analyze(root: string): Analysis {
   for (const [name, set] of [["commands", vocab.commands], ["classes", vocab.cond.classes], ["races", vocab.cond.races], ["games", vocab.cond.games], ["locales", vocab.cond.locales]] as const) {
     if (!set.size) throw new Error(`vocabulary "${name}" extracted from source is empty; the source layout changed`);
   }
+  return { vocab, commandDefs, lua, read };
+}
 
+export function analyze(root: string): Analysis {
+  const { vocab, commandDefs, lua, read } = buildVocab(root);
   const guideFiles = lua.filter(isGuideFile);
   const wfDir = join(root, WF_DIR);
   const wfFiles = existsSync(wfDir) ? listFiles(wfDir).filter((p) => /\.lua$/i.test(p)).map((p) => WF_DIR + p) : [];

@@ -97,7 +97,11 @@ files["Scripts/**"]    = upstream_only
 -- Our code: strict. Guides/wf/ sits inside upstream's Guides/ and must win
 -- over the Guides/** section above; luacheck applies more specific path
 -- sections after less specific ones.
-files["Guides/wf/**"] = { enable = { "." } }
+files["Guides/wf/**"] = { enable = { "." }, read_globals = { "RXPGuides" } }
+-- Draft guides written by tools/compile-recording (never loaded: in no TOC
+-- or guide list). Generated lines carry recorded names and provenance
+-- comments, so their length is not limited.
+files["Guides/wf/drafts/**"] = { max_line_length = false }
 
 -- Our saved variables (declared in Wayfinder.toc through tools/build-toc).
 -- Only the core module assigns them; other files reach them through addon.WF.

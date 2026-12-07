@@ -43,4 +43,7 @@ ItemUpgrades.lua
 Modules/Core.lua
 Modules/SelfTest.lua
 Modules/DataDump.lua
+Modules/EventWriter.lua
 Modules/FieldLog.lua
+Modules/Recorder.lua
+Modules/FieldLogSteps.lua

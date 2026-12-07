@@ -145,7 +145,42 @@ local C_Timer = {
     timer = schedule(seconds, function() callback(timer) end)
     return timer
   end,
+  -- A repeating timer: callback(ticker) every `seconds` until Cancel() (or
+  -- `iterations` runs). Cancel() also removes the waiting run, so
+  -- pending_timers() drops at once.
+  NewTicker = function(seconds, callback, iterations)
+    local ticker = setmetatable({ _cancelled = false, _left = iterations }, Timer)
+    local function run()
+      if ticker._cancelled then return end
+      callback(ticker)
+      if ticker._left then ticker._left = ticker._left - 1 end
+      if not ticker._cancelled and (ticker._left == nil or ticker._left > 0) then
+        ticker._next = schedule(seconds, run)
+      end
+    end
+    ticker._next = schedule(seconds, run)
+    function ticker.Cancel()
+      ticker._cancelled = true
+      for i, timer in ipairs(state.timers) do
+        if timer == ticker._next then
+          table.remove(state.timers, i)
+          break
+        end
+      end
+    end
+    state.tickers[#state.tickers + 1] = ticker
+    return ticker
+  end,
 }
+
+--- Tickers created since the last reset that are not cancelled.
+function M.active_tickers()
+  local n = 0
+  for _, ticker in ipairs(state.tickers) do
+    if not ticker._cancelled then n = n + 1 end
+  end
+  return n
+end
 
 --- Move the clock forward and run every timer that falls due, in due order.
 function M.advance(seconds)
@@ -350,6 +385,7 @@ function M.reset()
   state = {
     frames = {},
     timers = {},
+    tickers = {},
     seq = 0,
     now = 0,
     cpu = 0,
