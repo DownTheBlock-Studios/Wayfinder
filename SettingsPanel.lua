@@ -128,9 +128,10 @@ local settingsDBDefaults = {
         enableTracker = true,
         enableLevelUpAnnounceSolo = false,
         enableLevelUpAnnounceGroup = false,
-        enableFlyStepAnnouncements = true,
+        enableFlyStepAnnouncements = false, -- WF: privacy default off (was true; security audit)
         alwaysSendBranded = true,
         checkVersions = true,
+        announceSelfToParty = false, -- WF: privacy; AnnounceSelf sends nothing unless the player opts in
         enableLevelingReportInspections = true,
         levelSplitsHistory = 10,
         levelSplitsFontSize = 11,
@@ -2019,6 +2020,14 @@ function addon.settings:CreateAceOptionsPanel()
                         width = optionsWidth * 1.5,
                         order = 1
                     },
+                    -- WF: opt-in for the party announcement (name, class, level, XP, addon and guide version)
+                    announceSelfToParty = {
+                        name = L("Share my level and addon version with party"),
+                        desc = L("Tells party members who use this addon your name, class, level, XP, addon version and current guide. Off by default."),
+                        type = "toggle",
+                        width = optionsWidth * 1.5,
+                        order = 1.1
+                    },
                     commsLevelUpOptionsHeader = {
                         name = L("Announcements"),
                         type = "header",
@@ -3256,6 +3265,7 @@ function addon.settings:CreateAceOptionsPanel()
                                     p.enableLevelUpAnnounceGroup or
                                     p.enableFlyStepAnnouncements or
                                     p.alwaysSendBranded or p.checkVersions or
+                                    p.announceSelfToParty or -- WF: an opted-in announce counts as "on"
                                     p.enableLevelingReportInspections or
                                     p.enableVendorTreasure or
                                     p.enableItemUpgrades or
@@ -3280,6 +3290,8 @@ function addon.settings:CreateAceOptionsPanel()
                             p.enableFlyStepAnnouncements = value
                             p.alwaysSendBranded = value
                             p.checkVersions = value
+                            -- WF: switched off with the rest, but never switched on here: sharing stays opt-in
+                            if not value then p.announceSelfToParty = false end
                             p.enableLevelingReportInspections = value
                             p.enableVendorTreasure = value
                             p.enableItemUpgrades = value

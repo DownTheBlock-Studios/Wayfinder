@@ -3170,6 +3170,17 @@ function addon.v2:EncodePlayerActiveSteps(payload)
     if ok and type(encoded) == "string" then return encoded end
 end
 
+-- WF: bounds for a party member's active-step payload (security audit). The sender (EncodePlayerActiveSteps)
+-- sends the sticky steps still open plus the current step and its tip: a handful in practice, each a
+-- few non-table fields and the step text (a few hundred bytes serialized), so a real payload is roughly
+-- 1-2 KB serialized and well under 2 KB once compressed and base64-encoded. The caps leave a wide margin.
+-- C_EncodingUtil.DecompressString has no confirmed size-limit argument, so the encoded cap is what bounds
+-- the work a hostile payload can cause (deflate expands at most ~1000:1); the decoded cap stops the rest
+-- before Deserialize.
+local MAX_ACTIVE_STEP_PAYLOAD_LENGTH = 8192 -- WF: base64 characters, checked before decoding
+local MAX_ACTIVE_STEP_DECODED_LENGTH = 65536 -- WF: decompressed bytes, checked before Deserialize
+local MAX_ACTIVE_STEPS = 100 -- WF: steps, checked while validating the decoded table
+
 function addon.v2:IsValidActiveStepsPayload(steps)
     if type(steps) ~= "table" then return false end
 
@@ -3180,6 +3191,7 @@ function addon.v2:IsValidActiveStepsPayload(steps)
         end
 
         count = count + 1
+        if count > MAX_ACTIVE_STEPS then return false end -- WF: step-count cap
     end
 
     if count ~= #steps then return false end
@@ -3212,12 +3224,14 @@ end
 
 function addon.v2:DecodePlayerActiveSteps(encodedPayload)
     if type(encodedPayload) ~= "string" then return end
+    if #encodedPayload > MAX_ACTIVE_STEP_PAYLOAD_LENGTH then return end -- WF: length cap before decoding
 
     if not canEncode then return end -- WF: decode with C_EncodingUtil instead of LibDeflate; bad input returns nil
     local ok, decompressed = pcall(function()
         return EncodingUtil.DecompressString(EncodingUtil.DecodeBase64(encodedPayload))
     end)
     if not ok or type(decompressed) ~= "string" then return end
+    if #decompressed > MAX_ACTIVE_STEP_DECODED_LENGTH then return end -- WF: decoded-size cap before Deserialize
 
     local deserializeResult, deserialized = addon.comms:Deserialize(decompressed)
     if not deserializeResult or not self:IsValidActiveStepsPayload(deserialized) then return end

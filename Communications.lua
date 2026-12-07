@@ -3,6 +3,7 @@ local _, addon = ...
 local _G = _G
 
 local fmt, mrand, smatch, sbyte, tostr = string.format, math.random, string.match, string.byte, tostring
+local sfind = string.find -- WF: used by IsValidAnnounce
 
 local GetNumGroupMembers, GetTime, pcall = _G.GetNumGroupMembers, _G.GetTime, _G.pcall
 local UnitXP, UnitXPMax, UnitName, UnitClassBase = _G.UnitXP, _G.UnitXPMax, _G.UnitName, _G.UnitClassBase
@@ -17,6 +18,15 @@ local AceGUI = LibStub("AceGUI-3.0")
 addon.comms = addon:NewModule("Communications", "AceEvent-3.0", "AceComm-3.0", "AceSerializer-3.0")
 
 addon.comms._commPrefix = "RXPGComms"
+
+-- WF: bounds for data other players send us (security audit, before the first in-game run)
+local MAX_STORED_PLAYERS = 500 -- WF: size of the saved players table; a new name evicts the oldest beyond this
+local MAX_ANNOUNCED_NAME_LENGTH = 48 -- WF: Forever names are "First Last"; generous
+local MAX_ANNOUNCED_CLASS_LENGTH = 16 -- WF: class file tokens, e.g. "DEATHKNIGHT"
+local MAX_ANNOUNCED_GUIDE_VERSION = 100000 -- WF: guide versions are small integers
+-- WF: anchored, bounded, no "|" possible; the only form of another player's release we compare or print
+local RELEASE_PATTERN = "^v(%d%d?%d?)%.(%d%d?%d?)%.(%d%d?%d?)(%a?)$"
+
 addon.comms.state = {
     rxpGroupDetected = false,
     updateFound = {guide = false, addon = false},
@@ -205,6 +215,38 @@ function addon.comms:QUEST_TURNED_IN(_, _, xpReward)
     self:TallyGroup(xpReward)
 end
 
+-- WF: the one bounded insert into the saved players table (security audit). A new name beyond
+-- MAX_STORED_PLAYERS evicts the entry seen longest ago; seenAt is wall-clock time() so it survives sessions
+-- (lastSeen is GetTime(), which resets). Entries without seenAt (saved before this change) go first.
+local function getOrAddPlayer(players, name, newRecord)
+    local entry = players[name]
+    if not entry then
+        local count = 0
+        for _ in pairs(players) do count = count + 1 end
+        while count >= MAX_STORED_PLAYERS do
+            local oldestName, oldestAt
+            for n, p in pairs(players) do
+                local at = type(p) == "table" and tonumber(p.seenAt) or 0
+                if not oldestAt or at < oldestAt then oldestName, oldestAt = n, at end
+            end
+            players[oldestName] = nil
+            count = count - 1
+        end
+        entry = newRecord
+        players[name] = entry
+    end
+    entry.seenAt = time()
+    return entry
+end
+
+-- WF: true when a comms sender is in the current group, by the roster UpdateParty keeps (bare names);
+-- a "-Realm" suffix on the sender is allowed
+local function senderInGroup(sender)
+    local members = addon.comms.state.group and addon.comms.state.group.members
+    if type(sender) ~= "string" or type(members) ~= "table" then return false end
+    return members[sender] ~= nil or members[smatch(sender, "^([^%-]+)%-") or ""] ~= nil
+end
+
 function addon.comms:TallyGroup(xp)
     if GetNumGroupMembers() < 1 then return end
     if not xp then return end
@@ -225,8 +267,10 @@ function addon.comms:TallyGroup(xp)
             self.players[name].xp = xp + (self.players[name].xp or 0)
             -- Only calculate < 5 minutes between XP gains
             if diff < 300 then self.players[name].timePlayed = self.players[name].timePlayed + diff end
+            self.players[name].seenAt = time() -- WF: eviction order for getOrAddPlayer
         else
-            self.players[name] = {xp = xp, timePlayed = 0, class = UnitClassBase("party" .. i)}
+            -- WF: bounded insert (was a direct, uncapped assignment)
+            getOrAddPlayer(self.players, name, {xp = xp, timePlayed = 0, class = UnitClassBase("party" .. i)})
         end
 
     end
@@ -234,6 +278,8 @@ function addon.comms:TallyGroup(xp)
 end
 
 function addon.comms:AnnounceSelf(command)
+    -- WF: privacy: send name, class, level, XP, release and guide to the party only when the player opts in
+    if not addon.settings.profile.announceSelfToParty then return end
     -- TODO call when active guide changes
     local data = {
         command = command,
@@ -260,21 +306,64 @@ function addon.comms:OnCommReceived(prefix, data, _, sender)
 
     if not status or type(obj) ~= "table" or type(obj.command) ~= "string" then return end
 
-    self.state.rxpGroupDetected = true
-
+    -- WF: rxpGroupDetected is set only by a known command that passed its validation (security audit):
+    -- ANNOUNCE/REPLY by IsValidAnnounce; STEP needs a string payload and a sender in the current group.
+    -- Unknown commands change nothing.
     if obj.command == 'ANNOUNCE' then
+        if not self:IsValidAnnounce(obj, sender) then return end -- WF
+        self.state.rxpGroupDetected = true -- WF: moved here from above the dispatch
         self:HandleAnnounce(obj)
         self:AnnounceSelf("REPLY")
     elseif obj.command == 'REPLY' then
+        if not self:IsValidAnnounce(obj, sender) then return end -- WF
+        self.state.rxpGroupDetected = true -- WF: moved here from above the dispatch
         self:HandleAnnounce(obj)
         -- Don't respond on REPLY
-    elseif obj.command == 'STEP' and type(obj.encodedPayload) == "string" then
+    elseif obj.command == 'STEP' and type(obj.encodedPayload) == "string" and senderInGroup(sender) then -- WF
+        self.state.rxpGroupDetected = true -- WF: moved here from above the dispatch
         addon.v2.events:Trigger("UpdateActiveSteps", obj.encodedPayload, sender)
     end
 
 end
 
+-- WF: true when AceComm's sender is the announced name, bare or with a "-Realm" suffix (security audit)
+local function senderMatchesName(sender, name)
+    if type(sender) ~= "string" then return false end
+    return sender == name or smatch(sender, "^([^%-]+)%-") == name
+end
+addon.comms.SenderMatchesName = senderMatchesName -- WF: shared with LevelingTracker's whisper handler
+
+-- WF: validate an ANNOUNCE/REPLY from another player before anything reads or stores it (security audit).
+-- Never raises on malformed input; returns false instead.
+function addon.comms:IsValidAnnounce(data, sender)
+    if type(data) ~= "table" or type(data.player) ~= "table" or type(data.addon) ~= "table" then return false end
+
+    local name, class, level = data.player.name, data.player.class, data.player.level
+    if type(name) ~= "string" or #name < 1 or #name > MAX_ANNOUNCED_NAME_LENGTH or sfind(name, "[%c|]") then
+        return false
+    end
+    if type(class) ~= "string" or #class > MAX_ANNOUNCED_CLASS_LENGTH or not smatch(class, "^%u+$") then
+        return false
+    end
+    local maxLevel = tonumber(addon.player.maxlevel) or 60
+    if type(level) ~= "number" or level < 1 or level > maxLevel or level % 1 ~= 0 then return false end
+
+    if not senderMatchesName(sender, name) then
+        -- Only the client-supplied sender is printed, escaped; never the claimed name
+        self.PrettyDebug("Ignored announce: sender %s does not match the announced name",
+                         (tostr(sender):gsub("|", "||")))
+        return false
+    end
+
+    return true
+end
+
 function addon.comms:IsNewRelease(theirRelease, name)
+    -- WF: compare (and ever print) another player's release only if it passes the strict anchored pattern
+    if type(theirRelease) ~= "string" then return false end
+    local theirMajor, theirMinor, theirPatch, theirSub = smatch(theirRelease, RELEASE_PATTERN)
+    if not theirMajor then return false end -- WF: also covers 'Development'
+
     -- Treat Development announcements as equal to current
     if theirRelease == 'Development' then
         return false
@@ -284,14 +373,14 @@ function addon.comms:IsNewRelease(theirRelease, name)
     end
 
     local myMajor, myMinor, myPatch, mySub = smatch(addon.release, "v(%d+)%.(%d+)%.(%d+)(%a?)")
+    -- WF: our own release ("0.1.0-dev", or a localized 'Development') may not parse; fmt('%d', nil) would raise
+    if not myMajor then return false end
 
     mySub = mySub and sbyte(mySub) or 0
 
     local myIntVersion = tonumber(fmt('%d%d%d', myMajor, myMinor, myPatch))
 
-    local theirMajor, theirMinor, theirPatch, theirSub = smatch(theirRelease, "v(%d+)%.(%d+)%.(%d)(%a?)")
-
-    theirSub = theirSub and sbyte(theirSub) or 0
+    theirSub = theirSub and sbyte(theirSub) or 0 -- WF: theirMajor..theirSub now parsed at the top
 
     local theirIntVersion = tonumber(fmt('%d%d%d', theirMajor, theirMinor, theirPatch))
 
@@ -305,11 +394,20 @@ function addon.comms:IsNewRelease(theirRelease, name)
 end
 
 function addon.comms:HandleAnnounce(data)
-    if not self.players[data.player.name] then self.players[data.player.name] = {timePlayed = 0} end
+    -- WF: callers pass only data that passed IsValidAnnounce; check again so a direct call cannot raise
+    if type(data) ~= "table" or type(data.player) ~= "table" or type(data.player.name) ~= "string" or
+        type(data.addon) ~= "table" then return end
+
+    -- WF: bounded insert (evicts the entry seen longest ago when full) and seenAt stamp
+    getOrAddPlayer(self.players, data.player.name, {timePlayed = 0})
+
+    -- WF: store XP% only when it is a number in 0..100 (a max-level sender may send NaN)
+    local xpPercentage = data.player.xpPercentage
+    if type(xpPercentage) ~= "number" or not (xpPercentage >= 0 and xpPercentage <= 100) then xpPercentage = nil end
 
     self.players[data.player.name].class = data.player.class
     self.players[data.player.name].level = data.player.level
-    self.players[data.player.name].xpPercentage = data.player.xpPercentage
+    self.players[data.player.name].xpPercentage = xpPercentage -- WF: validated above
     self.players[data.player.name].isRxp = true
     self.players[data.player.name].lastSeen = GetTime()
 
@@ -325,13 +423,20 @@ function addon.comms:HandleAnnounce(data)
         self.PrettyPrint(L("There's a new addon version (%s) available"), data.addon.release)
     end
 
-    if not self.state.updateFound.guide and addon.currentGuide and data.guide and addon.currentGuide.name ==
-        data.guide.name and addon.currentGuide.version and data.guide.version and addon.currentGuide.version <
-        data.guide.version then
+    -- WF: their guide version must be a bounded number (a string would make "<" raise); print our own guide
+    -- name, which equals theirs here, never their string
+    local theirGuideVersion = type(data.guide) == "table" and data.guide.version
+    if type(theirGuideVersion) ~= "number" or not (theirGuideVersion >= 0 and
+        theirGuideVersion < MAX_ANNOUNCED_GUIDE_VERSION) then return end
+    local myGuideVersion = addon.currentGuide and tonumber(addon.currentGuide.version)
+
+    if not self.state.updateFound.guide and addon.currentGuide and addon.currentGuide.name ==
+        data.guide.name and myGuideVersion and myGuideVersion < theirGuideVersion then -- WF: validated numbers
 
         self.state.updateFound.guide = true
 
-        self.PrettyPrint(L("There's a new version (%s) available for %s"), data.guide.version, data.guide.name)
+        self.PrettyPrint(L("There's a new version (%s) available for %s"), theirGuideVersion,
+                         addon.currentGuide.name) -- WF: validated number, our own name
     end
 end
 

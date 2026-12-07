@@ -1364,7 +1364,7 @@ function addon.tracker:OnCommReceived(prefix, data, distribution, sender)
     local status, obj = self:Deserialize(data)
 
     addon.comms.PrettyDebug("Deserialize:status %s", tostring(status))
-    if not status or not obj.command then return end
+    if not status or type(obj) ~= "table" or not obj.command then return end -- WF: obj may be any type
 
     if obj.command == 'LEVEL_REPORT_REQ' then
         local secondsSinceLogin = difftime(time(), addon.tracker.state.login.time)
@@ -1381,12 +1381,17 @@ function addon.tracker:OnCommReceived(prefix, data, distribution, sender)
         addon.comms.PrettyDebug("Responding to LEVEL_REPORT_REQ, from %s", sender)
         self:SendCommMessage(self._commPrefix, sz, "WHISPER", sender)
     elseif obj.command == 'LEVEL_REPORT_RESP' then
-        if sender ~= obj.playerName then
+        -- WF: same match rule as announces: bare name, or name plus a "-Realm" suffix (cross-realm sender)
+        if not addon.comms.SenderMatchesName(sender, obj.playerName) then
             if d then
-                addon.comms.PrettyDebug("Invalid LEVEL_REPORT_RESP, %s != %s", sender, obj.playerName)
-                return
+                -- WF: print only the client-supplied sender; the claimed name is untrusted text
+                addon.comms.PrettyDebug("Invalid LEVEL_REPORT_RESP from %s", (tostring(sender):gsub("|", "||")))
             end
+            return -- WF: always drop a mismatched sender (was: only when debug was on)
         end
+        -- WF: fields read by CreateGui, UpdateReport and INSPECT_READY must have the right type
+        if type(obj.playerLevel) ~= "number" or type(obj.reportData) ~= "table" or
+            type(obj.compileTime) ~= "number" then return end
         addon.comms.PrettyDebug("Caching LEVEL_REPORT_RESP, from %s at %s", sender, obj.compileTime)
 
         self.state.otherReports[sender] = obj
